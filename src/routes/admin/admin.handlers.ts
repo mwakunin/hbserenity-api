@@ -25,7 +25,12 @@ import type {
 
 export const reconcile: HostRouteHandler<ReconcileRoute> = async (c) => {
   const { host, asHost } = c.var;
-  const summary = await reconcilePayments({ host, asHost }, c.var.logger);
+
+  // The rest does not depend on it: with keys that no longer decrypt this fails
+  // on every press, and stays still end. The failure is reported afterwards.
+  const [settling] = await Promise.allSettled([
+    reconcilePayments({ host, asHost }, c.var.logger),
+  ]);
 
   // Attempts that never reached a push hold nothing real, so freeing them is
   // safe and unblocks the guest's retries.
@@ -35,8 +40,11 @@ export const reconcile: HostRouteHandler<ReconcileRoute> = async (c) => {
   // reviewable. Nothing else advances a booking past `confirmed`.
   const staysCompleted = await asHost(completePastStays);
 
+  if (settling.status === "rejected")
+    throw settling.reason;
+
   return c.json(
-    { ...summary, releasedUndispatched, staysCompleted },
+    { ...settling.value, releasedUndispatched, staysCompleted },
     HttpStatusCodes.OK,
   );
 };

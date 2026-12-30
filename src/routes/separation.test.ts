@@ -1,12 +1,14 @@
 import { eq } from "drizzle-orm";
+import { Buffer } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestHost, TestUser } from "@/test/helpers";
 
 import db from "@/db";
-import { amenities, bookings, payments, properties, propertyBlackouts, propertyImages, propertyRateOverrides, refunds } from "@/db/schema";
+import { amenities, bookings, hosts, payments, properties, propertyBlackouts, propertyImages, propertyRateOverrides, refunds } from "@/db/schema";
 import { sentEmails } from "@/lib/email";
 import { resetTokenCache } from "@/lib/mpesa";
+import { sealCredentials } from "@/lib/mpesa-account";
 import { addMembership, app, at, dayFromNow, makeHost, makeProperty, nextEmail, nextPhone, resetDb, signIn, signUpWithEmail, testHost } from "@/test/helpers";
 
 /**
@@ -176,18 +178,23 @@ describe("one host and another", () => {
   });
 
   describe("paying", () => {
+    /** The consumer key in a request for a token. */
+    const keyOf = (auth: string) => Buffer.from(auth.replace("Basic ", ""), "base64").toString().split(":")[0];
+
     /** Safaricom, answering everything, and keeping what it was asked. */
     function safaricom() {
       const asked: { url: string; auth: string; body: Record<string, unknown> }[] = [];
       vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
         const url = String(input);
+        const auth = (init?.headers as Record<string, string>).Authorization;
         asked.push({
           url,
-          auth: (init?.headers as Record<string, string>).Authorization,
+          auth,
           body: init?.body ? JSON.parse(String(init.body)) : {},
         });
         const answer = url.includes("/oauth/")
-          ? { access_token: "tok", expires_in: "3599" }
+          // A token of the account's own, so that using another's shows.
+          ? { access_token: `for-${keyOf(auth)}`, expires_in: "3599" }
           : url.includes("stkpushquery")
             ? { ResultCode: "0", ResultDesc: "Paid" }
             : { MerchantRequestID: "mr-1", CheckoutRequestID: "ws_CO_1", ResponseCode: "0" };
@@ -237,6 +244,38 @@ describe("one host and another", () => {
 
       const push = asked.find(a => a.url.includes("processrequest"))!;
       expect(push.body.CallBackURL).toBe(`https://example.test/mpesa/callback/${testHost.mpesaCallbackToken}`);
+    });
+
+    it("charges, and asks about the payment, on each host's own account", async () => {
+      const accounts = [
+        { host: testHost, shortcode: "111111", name: "mine" },
+        { host: other, shortcode: "222222", name: "theirs" },
+      ];
+      for (const { host, shortcode, name } of accounts) {
+        await db.update(hosts).set({
+          mpesaShortcode: shortcode,
+          mpesaCredentials: sealCredentials({ consumerKey: name, consumerSecret: `${name}-secret`, passkey: `${name}-passkey` }),
+        }).where(eq(hosts.id, host.id));
+      }
+
+      for (const { host, shortcode, name } of accounts) {
+        const asked = safaricom();
+        const booking = await bookAndPay(host);
+        await callback(host.mpesaCallbackToken!, booking.totalAmountCents / 100);
+
+        // Both hosts' requests carry the same ids here, so the second push would
+        // be refused as a repeat of the first.
+        await db.update(payments).set({ checkoutRequestId: null }).where(eq(payments.bookingId, booking.id));
+
+        const calls = asked.filter(a => !a.url.includes("/oauth/"));
+        expect(calls.map(a => a.url.split("/").at(-1))).toEqual(["processrequest", "query"]);
+        for (const { auth, body } of calls) {
+          expect(auth).toBe(`Bearer for-${name}`);
+          expect(body.BusinessShortCode).toBe(shortcode);
+          expect(Buffer.from(String(body.Password), "base64").toString())
+            .toBe(`${shortcode}${name}-passkey${body.Timestamp}`);
+        }
+      }
     });
 
     it("ignores a result that arrives at another host's address", async () => {
