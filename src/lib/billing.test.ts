@@ -40,4 +40,16 @@ describe("what paying adds", () => {
   ])("counts %s", (_case, paidUntil, months, expected) => {
     expect(renewedUntil(paidUntil, months, CHARGED, TODAY)).toBe(expected);
   });
+
+  // Months are not all as long as each other, and none is cut short for it.
+  it.each([
+    ["the whole of March, on time", "2026-02-28", 1, "2026-02-20", "2026-03-31"],
+    ["the whole of March, after bookings stopped", "2026-01-10", 1, "2026-03-01", "2026-03-31"],
+    ["the whole of six months", "2026-02-28", 6, "2026-02-20", "2026-08-31"],
+    ["to the end of February, on time", "2026-01-31", 1, "2026-01-20", "2026-02-28"],
+    ["to the end of February, after bookings stopped", "2025-12-01", 1, "2026-01-31", "2026-02-28"],
+    ["to the end of a leap February", "2028-01-31", 1, "2028-01-20", "2028-02-29"],
+  ])("gives %s", (_case, paidUntil, months, today, expected) => {
+    expect(renewedUntil(paidUntil, months, CHARGED, today)).toBe(expected);
+  });
 });
