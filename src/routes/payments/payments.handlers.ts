@@ -145,12 +145,12 @@ export const initiate: HostRouteHandler<InitiateRoute> = async (c) => {
 
   // Before anything is recorded: with no paybill there is nobody to pay, and an
   // attempt inserted here would block the booking with nothing behind it.
-  if (!account) {
-    return c.json(
-      { message: `${host.name} is not taking M-Pesa payments yet. Please contact them to arrange payment.` },
-      HttpStatusCodes.CONFLICT,
-    );
-  }
+  const notTakingMpesa = {
+    message: `${host.name} is not taking M-Pesa payments yet. Please contact them to arrange payment.`,
+  };
+
+  if (!account)
+    return c.json(notTakingMpesa, HttpStatusCodes.CONFLICT);
 
   const payFrom = normalizeKenyanPhone(phoneNumber ?? user.phoneNumber ?? "");
   if (!payFrom) {
@@ -193,9 +193,9 @@ export const initiate: HostRouteHandler<InitiateRoute> = async (c) => {
   // be charged twice. The `payments_one_pending_per_booking` partial unique
   // index is the real guard — the check just yields a clearer 409 in the
   // ordinary case.
-  let payment;
+  let attempt;
   try {
-    payment = await asHost(async (tx) => {
+    attempt = await asHost(async (tx) => {
       // Re-read the booking under a lock. The status check near the top of
       // this handler is stale by now: releaseStaleAttempt above may have made
       // network calls to Safaricom, and a callback can confirm the booking in
@@ -208,7 +208,16 @@ export const initiate: HostRouteHandler<InitiateRoute> = async (c) => {
         .for("update");
 
       if (!current || current.status !== "pending_payment")
-        return null;
+        return "not_payable" as const;
+
+      // The account too, for the same reason: the host may have saved other
+      // keys since. Held until this commits, and saving keys waits for an
+      // attempt that is recorded, so the prompt goes out on the account its
+      // result will be checked against.
+      const payee = await loadMpesaAccount(tx, host.id, { hold: true });
+
+      if (!payee)
+        return "no_account" as const;
 
       // A new row per attempt — payment history is append-only, so a retry
       // never overwrites the record of a previous failure.
@@ -218,7 +227,7 @@ export const initiate: HostRouteHandler<InitiateRoute> = async (c) => {
       // prompt may exist, and nothing may release the attempt without proof it
       // doesn't — doing it separately left a window where the booking could be
       // confirmed between insert and marker.
-      const [row] = await tx.insert(payments).values({
+      const [payment] = await tx.insert(payments).values({
         hostId: host.id,
         bookingId: booking.id,
         phoneNumber: payFrom,
@@ -226,7 +235,7 @@ export const initiate: HostRouteHandler<InitiateRoute> = async (c) => {
         pushDispatchedAt: new Date(),
       }).returning();
 
-      return row;
+      return { payment, payee };
     });
   }
   catch (err) {
@@ -239,16 +248,21 @@ export const initiate: HostRouteHandler<InitiateRoute> = async (c) => {
     throw err;
   }
 
-  if (!payment) {
+  if (attempt === "no_account")
+    return c.json(notTakingMpesa, HttpStatusCodes.CONFLICT);
+
+  if (attempt === "not_payable") {
     return c.json(
       { message: "This booking is no longer awaiting payment." },
       HttpStatusCodes.CONFLICT,
     );
   }
 
+  const { payment, payee } = attempt;
+
   let push;
   try {
-    push = await stkPush(account, {
+    push = await stkPush(payee, {
       phoneNumber: payFrom,
       amountCents: booking.totalAmountCents,
       accountReference: booking.id.slice(0, 8),

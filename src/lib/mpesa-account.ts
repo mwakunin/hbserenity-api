@@ -40,9 +40,16 @@ export function callbackUrlFor(token: string): string | null {
  *
  * Null is an ordinary answer, not an error: a host may show their homes before
  * their keys arrive from Safaricom. Callers check it before recording anything.
+ *
+ * With `hold`, the account cannot change until this transaction ends. That is for
+ * recording a payment, whose result only the account it was made on can confirm.
  */
-export async function loadMpesaAccount(tx: AppDb, hostId: string): Promise<MpesaAccount | null> {
-  const [row] = await tx
+export async function loadMpesaAccount(
+  tx: AppDb,
+  hostId: string,
+  { hold = false } = {},
+): Promise<MpesaAccount | null> {
+  const query = tx
     .select({
       shortcode: hosts.mpesaShortcode,
       till: hosts.mpesaTill,
@@ -51,6 +58,9 @@ export async function loadMpesaAccount(tx: AppDb, hostId: string): Promise<Mpesa
     })
     .from(hosts)
     .where(eq(hosts.id, hostId));
+
+  // Shared, so that guests paying at the same time do not wait for each other.
+  const [row] = await (hold ? query.for("share") : query);
 
   if (!row?.shortcode || !row.credentials || !row.token)
     return null;
