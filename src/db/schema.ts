@@ -155,8 +155,6 @@ export const hosts = pgTable(
      * Not in `rentals_app`'s grant: a host cannot extend their own.
      */
     paidUntil: date("paid_until", { mode: "string" }),
-    /** The last billing email sent, as `<paid_until>:<notice>`, so each goes once. */
-    billingNotice: text("billing_notice"),
 
     /**
      * Who opened the site themselves, which is limited per person. Null when the
@@ -246,6 +244,7 @@ export const subscriptionPayments = pgTable(
     months: integer("months").notNull(),
     /** What it came to when they paid: the price may change later. */
     amountCents: integer("amount_cents").notNull(),
+    currency: text("currency").notNull().default("KES"),
     status: paymentStatusEnum("status").notNull().default("pending"),
     /**
      * This payment's own segment of the address its result is posted to. It is
@@ -288,6 +287,12 @@ export const memberships = pgTable(
     userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
     role: text("role").$type<MembershipRole>().notNull(),
     isActive: boolean("is_active").notNull().default(true),
+    /**
+     * The last email they were sent about the host's plan, as
+     * `<paid_until>:<notice>`, so each goes once. Theirs and not the host's: one
+     * address that fails must not have everybody else written to again.
+     */
+    billingNotice: text("billing_notice"),
     createdAt: createdAt(),
   },
   table => [

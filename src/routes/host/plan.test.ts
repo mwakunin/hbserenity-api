@@ -20,10 +20,13 @@ let verdict = 0;
 /** Bodies of the pushes sent, and how the next one is answered. */
 let pushes: Record<string, unknown>[] = [];
 let pushAnswer: () => Response;
+/** Something that happens while we wait for Safaricom to say. Once. */
+let whileAsking: (() => unknown) | null = null;
 
 function safaricom() {
   verdict = 0;
   pushes = [];
+  whileAsking = null;
   pushAnswer = () => Response.json({
     ResponseCode: "0",
     MerchantRequestID: `m-${pushes.length}`,
@@ -35,8 +38,13 @@ function safaricom() {
     const url = String(input);
     if (url.includes("/oauth/"))
       return Response.json({ access_token: "tok", expires_in: "3599" });
-    if (url.includes("/stkpushquery/"))
-      return Response.json({ ResultCode: String(verdict), ResultDesc: "as asked" });
+    if (url.includes("/stkpushquery/")) {
+      const answer = Response.json({ ResultCode: String(verdict), ResultDesc: "as asked" });
+      const meanwhile = whileAsking;
+      whileAsking = null;
+      await meanwhile?.();
+      return answer;
+    }
 
     pushes.push(JSON.parse(String(init?.body)));
     return pushAnswer();
@@ -261,6 +269,36 @@ describe("what a host pays us", () => {
       expect((await theHost()).paidUntil).toBe(addMonths(addDays(TODAY, 3), 1));
     });
 
+    it.each([
+      ["and Safaricom tells us so too", 0, 3],
+      ["and Safaricom has no answer for us", 1001, 6],
+    ])("sends no other when the last one is paid while we ask about it, %s", async (_case, answer, minutes) => {
+      await pay();
+      await age(minutes);
+      verdict = answer;
+      whileAsking = () => {
+        verdict = 0;
+        return callback();
+      };
+
+      const res = await pay();
+
+      expect(res.status).toBe(409);
+      expect((await res.json()).message).toMatch(/confirmed/);
+      expect(pushes).toHaveLength(1);
+      expect((await theHost()).paidUntil).toBe(addMonths(addDays(TODAY, 3), 1));
+    });
+
+    it("sends another when the last one fails while we ask about it", async () => {
+      await pay();
+      await age(3);
+      verdict = 1032;
+      whileAsking = () => callback();
+
+      expect((await pay()).status).toBe(202);
+      expect((await thePayments()).map(p => p.status)).toEqual(["failed", "pending"]);
+    });
+
     it("gives up waiting, and still counts a late result", async () => {
       await pay();
       verdict = 1001;
@@ -441,6 +479,32 @@ describe("what a host pays us", () => {
       expect(await sendBillingNotices(log)).toBe(0);
       expect(await sendBillingNotices(log)).toBe(1);
       push.mockRestore();
+    });
+
+    it("reach everybody else, once, when one address fails every time", async () => {
+      const others = [nextEmail(), nextEmail()];
+      for (const other of others)
+        await addMembership((await signUpWithEmail(other)).id, testHost.id);
+      sentEmails.length = 0;
+      await given({ paidUntil: addDays(TODAY, 1) });
+
+      // The one in the middle, so there is somebody on either side of it.
+      const deliver = sentEmails.push.bind(sentEmails);
+      const push = vi.spyOn(sentEmails, "push").mockImplementation((...mail) => {
+        if (mail[0].to === others[0])
+          throw new Error("no such mailbox");
+        return deliver(...mail);
+      });
+
+      for (let run = 0; run < 3; run++)
+        await sendBillingNotices(log);
+      expect(sentTo().sort()).toEqual([email, others[1]].sort());
+
+      // And that one as soon as it works.
+      push.mockRestore();
+      await sendBillingNotices(log);
+      await sendBillingNotices(log);
+      expect(sentTo().sort()).toEqual([email, ...others].sort());
     });
   });
 });

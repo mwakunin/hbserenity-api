@@ -110,8 +110,8 @@ the money):
   `/mpesa/callback/plan/{token}`, one token per payment. It is a separate table
   because this money is ours and a host may read it but never write it.
 - The reconciliation task settles lost results and sends the reminders. Each is
-  recorded in `billing_notice` once all its emails are sent, so a failed one is
-  tried again on the next run, and somebody may then get it twice.
+  recorded per person, in `memberships.billing_notice`, once their email is sent,
+  so a failed one is tried again on the next run without writing to the others again.
 
 ## Tech stack & key libraries
 
