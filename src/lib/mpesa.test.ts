@@ -1,6 +1,8 @@
 import { Buffer } from "node:buffer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { MpesaAccount } from "./mpesa";
+
 import {
   DARAJA_TIMEOUT_MS,
   darajaTimestamp,
@@ -20,6 +22,15 @@ function jsonResponse(body: unknown, status = 200) {
     headers: { "content-type": "application/json" },
   });
 }
+
+const ACCOUNT: MpesaAccount = {
+  consumerKey: "test-consumer-key",
+  consumerSecret: "test-consumer-secret",
+  passkey: "test-passkey",
+  shortcode: "174379",
+  till: null,
+  callbackUrl: "https://example.test/mpesa/callback/token-of-this-host",
+};
 
 const TOKEN_OK = { access_token: "tok-123", expires_in: "3599" };
 
@@ -70,7 +81,7 @@ describe("getAccessToken", () => {
   it("sends Basic auth built from the consumer key and secret", async () => {
     const fetchMock = mockFetch(jsonResponse(TOKEN_OK));
 
-    await getAccessToken();
+    await getAccessToken(ACCOUNT);
 
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain("/oauth/v1/generate?grant_type=client_credentials");
@@ -83,12 +94,28 @@ describe("getAccessToken", () => {
   it("caches the token instead of re-fetching per request", async () => {
     const fetchMock = mockFetch(jsonResponse(TOKEN_OK));
 
-    await getAccessToken();
-    await getAccessToken();
-    await getAccessToken();
+    await getAccessToken(ACCOUNT);
+    await getAccessToken(ACCOUNT);
+    await getAccessToken(ACCOUNT);
 
     // Daraja rate-limits this endpoint, so one call is the point.
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps one host's token apart from another's", async () => {
+    const fetchMock = mockFetch(
+      jsonResponse({ access_token: "first-host", expires_in: "3599" }),
+      jsonResponse({ access_token: "second-host", expires_in: "3599" }),
+    );
+    const another = { ...ACCOUNT, consumerKey: "another-key", consumerSecret: "another-secret" };
+
+    expect(await getAccessToken(ACCOUNT)).toBe("first-host");
+    expect(await getAccessToken(another)).toBe("second-host");
+
+    // Each still has their own afterwards, without asking again.
+    expect(await getAccessToken(ACCOUNT)).toBe("first-host");
+    expect(await getAccessToken(another)).toBe("second-host");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("re-fetches once the cached token has expired", async () => {
@@ -98,19 +125,19 @@ describe("getAccessToken", () => {
     );
 
     // expires_in 60 minus 60s of headroom means it is already stale.
-    expect(await getAccessToken()).toBe("first");
-    expect(await getAccessToken()).toBe("second");
+    expect(await getAccessToken(ACCOUNT)).toBe("first");
+    expect(await getAccessToken(ACCOUNT)).toBe("second");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("throws MpesaError on a non-OK response", async () => {
     mockFetch(new Response("nope", { status: 401 }));
-    await expect(getAccessToken()).rejects.toThrow(MpesaError);
+    await expect(getAccessToken(ACCOUNT)).rejects.toThrow(MpesaError);
   });
 
   it("throws when the response carries no access_token", async () => {
     mockFetch(jsonResponse({ nothing: true }));
-    await expect(getAccessToken()).rejects.toThrow(/no access_token/i);
+    await expect(getAccessToken(ACCOUNT)).rejects.toThrow(/no access_token/i);
   });
 });
 
@@ -128,7 +155,7 @@ describe("stkPush", () => {
   it("converts cents to whole shillings for Daraja", async () => {
     const fetchMock = mockFetch(jsonResponse(TOKEN_OK), jsonResponse(accepted));
 
-    await stkPush({
+    await stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 4_400_000,
       accountReference: "abc12345",
@@ -142,7 +169,7 @@ describe("stkPush", () => {
   it("strips the leading + from the phone number", async () => {
     const fetchMock = mockFetch(jsonResponse(TOKEN_OK), jsonResponse(accepted));
 
-    await stkPush({
+    await stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 100_000,
       accountReference: "abc",
@@ -154,10 +181,48 @@ describe("stkPush", () => {
     expect(body.PartyA).toBe("254712345678");
   });
 
+  it("pays a till as a till, through the store it belongs to", async () => {
+    const fetchMock = mockFetch(jsonResponse(TOKEN_OK), jsonResponse(accepted));
+
+    await stkPush({ ...ACCOUNT, till: "5123456" }, {
+      phoneNumber: "+254712345678",
+      amountCents: 100_000,
+      accountReference: "abc",
+      description: "d",
+    });
+
+    const body = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(body).toMatchObject({
+      TransactionType: "CustomerBuyGoodsOnline",
+      BusinessShortCode: "174379",
+      PartyB: "5123456",
+    });
+    // The password is the store's, not the till's.
+    expect(Buffer.from(body.Password, "base64").toString())
+      .toBe(`174379test-passkey${body.Timestamp}`);
+  });
+
+  it("pays a paybill as a paybill", async () => {
+    const fetchMock = mockFetch(jsonResponse(TOKEN_OK), jsonResponse(accepted));
+
+    await stkPush(ACCOUNT, {
+      phoneNumber: "+254712345678",
+      amountCents: 100_000,
+      accountReference: "abc",
+      description: "d",
+    });
+
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      TransactionType: "CustomerPayBillOnline",
+      BusinessShortCode: "174379",
+      PartyB: "174379",
+    });
+  });
+
   it("sends a password matching the timestamp it sends", async () => {
     const fetchMock = mockFetch(jsonResponse(TOKEN_OK), jsonResponse(accepted));
 
-    await stkPush({
+    await stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 100_000,
       accountReference: "abc",
@@ -173,7 +238,7 @@ describe("stkPush", () => {
   it("refuses an amount that is not a whole number of shillings", async () => {
     mockFetch(jsonResponse(TOKEN_OK));
 
-    await expect(stkPush({
+    await expect(stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 12_345,
       accountReference: "abc",
@@ -187,7 +252,7 @@ describe("stkPush", () => {
       jsonResponse({ ResponseCode: "1", errorMessage: "Invalid Amount" }),
     );
 
-    await expect(stkPush({
+    await expect(stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 100_000,
       accountReference: "abc",
@@ -198,7 +263,7 @@ describe("stkPush", () => {
   it("returns the correlation ids on success", async () => {
     mockFetch(jsonResponse(TOKEN_OK), jsonResponse(accepted));
 
-    const res = await stkPush({
+    const res = await stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 100_000,
       accountReference: "abc",
@@ -212,7 +277,7 @@ describe("stkPush", () => {
   it("truncates the reference and description to Daraja's limits", async () => {
     const fetchMock = mockFetch(jsonResponse(TOKEN_OK), jsonResponse(accepted));
 
-    await stkPush({
+    await stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 100_000,
       accountReference: "a".repeat(40),
@@ -246,13 +311,13 @@ describe("request timeouts", () => {
       jsonResponse({ ResultCode: "0", ResultDesc: "ok" }),
     );
 
-    await stkPush({
+    await stkPush(ACCOUNT, {
       phoneNumber: "+254712345678",
       amountCents: 100_000,
       accountReference: "abc",
       description: "d",
     });
-    await queryStkStatus("ws_CO_123");
+    await queryStkStatus(ACCOUNT, "ws_CO_123");
 
     expect(fetchMock.mock.calls).toHaveLength(3);
     for (const [, init] of fetchMock.mock.calls)
@@ -276,7 +341,7 @@ describe("queryStkStatus", () => {
       jsonResponse({ ResultCode: "0", ResultDesc: "The service request is processed successfully." }),
     );
 
-    const status = await queryStkStatus("ws_CO_123");
+    const status = await queryStkStatus(ACCOUNT, "ws_CO_123");
     expect(status.resultCode).toBe(0);
   });
 
@@ -286,13 +351,13 @@ describe("queryStkStatus", () => {
       jsonResponse({ ResultCode: "1032", ResultDesc: "Request cancelled by user" }),
     );
 
-    const status = await queryStkStatus("ws_CO_123");
+    const status = await queryStkStatus(ACCOUNT, "ws_CO_123");
     expect(status.resultCode).toBe(1032);
   });
 
   it("throws when the query endpoint errors", async () => {
     mockFetch(jsonResponse(TOKEN_OK), jsonResponse({}, 500));
-    await expect(queryStkStatus("ws_CO_123")).rejects.toThrow(MpesaError);
+    await expect(queryStkStatus(ACCOUNT, "ws_CO_123")).rejects.toThrow(MpesaError);
   });
 });
 

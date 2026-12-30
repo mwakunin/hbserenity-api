@@ -3,10 +3,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db from "@/db";
 import { bookings, properties, propertyBlackouts } from "@/db/schema";
-import { dayFromNow, makeProperty, nextEmail, nextPhone, resetDb, signIn, signUpWithEmail } from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextEmail, nextPhone, resetDb, signIn, signUpWithEmail, testHost } from "@/test/helpers";
 
 async function book(
   user: TestUser,
@@ -31,7 +30,7 @@ describe("bookings routes", () => {
     await resetDb();
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
     propertyId = property.id;
   });
 
@@ -241,7 +240,7 @@ describe("bookings routes", () => {
     });
 
     it("allows the same dates on a different property", async () => {
-      const other = await makeProperty(admin.id, { title: "Another place" });
+      const other = await makeProperty({ title: "Another place" });
 
       await book(guest, propertyId, dayFromNow(10), dayFromNow(15));
       const res = await book(guest, other.id, dayFromNow(10), dayFromNow(15));
@@ -425,7 +424,7 @@ describe("bookings routes", () => {
       });
 
       it("filters by property", async () => {
-        const other = await makeProperty(admin.id);
+        const other = await makeProperty();
         await blackout(admin, dayFromNow(10), dayFromNow(15));
         await app.request("/blackouts", {
           method: "POST",
@@ -518,8 +517,9 @@ describe("bookings routes", () => {
         // One property each: the EXCLUDE constraint forbids two blackouts
         // over the same dates on one property.
         for (const id of ids) {
-          const property = await makeProperty(admin.id);
+          const property = await makeProperty();
           await db.insert(propertyBlackouts).values({
+            hostId: testHost.id,
             id,
             propertyId: property.id,
             startDate: dayFromNow(10),

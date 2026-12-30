@@ -1,6 +1,7 @@
 import { eq, sql, sum } from "drizzle-orm";
 
-import db from "@/db";
+import type { AppDb } from "@/db";
+
 import { payments, refunds } from "@/db/schema";
 
 /**
@@ -21,7 +22,12 @@ export type RefundOutcome
   /** Would take total refunds past what the guest actually paid. */
     | { kind: "exceeds_payment"; alreadyRefundedCents: number; paymentCents: number };
 
-export async function recordRefund(input: {
+/**
+ * `db` is the host's transaction for the whole request. The lock below is held
+ * until that commits.
+ */
+export async function recordRefund(db: AppDb, input: {
+  hostId: string;
   paymentId: string;
   amountCents: number;
   reason: string;
@@ -29,47 +35,46 @@ export async function recordRefund(input: {
   mpesaReference: string;
   issuedBy: string;
 }): Promise<RefundOutcome> {
-  return db.transaction(async (tx) => {
-    // FOR UPDATE on the payment. "Total refunds must not exceed the payment"
-    // spans rows, so no CHECK constraint can express it — two concurrent
-    // refunds would each see the old total and both pass. Locking the payment
-    // serializes them, which is what makes the sum trustworthy.
-    const [payment] = await tx.select()
-      .from(payments)
-      .where(eq(payments.id, input.paymentId))
-      .for("update");
+  // FOR UPDATE on the payment. "Total refunds must not exceed the payment"
+  // spans rows, so no CHECK constraint can express it — two concurrent
+  // refunds would each see the old total and both pass. Locking the payment
+  // serializes them, which is what makes the sum trustworthy.
+  const [payment] = await db.select()
+    .from(payments)
+    .where(eq(payments.id, input.paymentId))
+    .for("update");
 
-    if (!payment)
-      return { kind: "not_found" as const };
+  if (!payment)
+    return { kind: "not_found" as const };
 
-    if (payment.status !== "success")
-      return { kind: "not_successful" as const, status: payment.status };
+  if (payment.status !== "success")
+    return { kind: "not_successful" as const, status: payment.status };
 
-    const [totals] = await tx.select({ total: sum(refunds.amountCents) })
-      .from(refunds)
-      .where(eq(refunds.paymentId, input.paymentId));
+  const [totals] = await db.select({ total: sum(refunds.amountCents) })
+    .from(refunds)
+    .where(eq(refunds.paymentId, input.paymentId));
 
-    // sum() is null when there are no rows, and a string otherwise.
-    const alreadyRefundedCents = totals?.total == null ? 0 : Number(totals.total);
+  // sum() is null when there are no rows, and a string otherwise.
+  const alreadyRefundedCents = totals?.total == null ? 0 : Number(totals.total);
 
-    if (alreadyRefundedCents + input.amountCents > payment.amountCents) {
-      return {
-        kind: "exceeds_payment" as const,
-        alreadyRefundedCents,
-        paymentCents: payment.amountCents,
-      };
-    }
+  if (alreadyRefundedCents + input.amountCents > payment.amountCents) {
+    return {
+      kind: "exceeds_payment" as const,
+      alreadyRefundedCents,
+      paymentCents: payment.amountCents,
+    };
+  }
 
-    const [refund] = await tx.insert(refunds).values({
-      paymentId: input.paymentId,
-      amountCents: input.amountCents,
-      reason: input.reason,
-      mpesaReference: input.mpesaReference,
-      issuedBy: input.issuedBy,
-    }).returning();
+  const [refund] = await db.insert(refunds).values({
+    hostId: input.hostId,
+    paymentId: input.paymentId,
+    amountCents: input.amountCents,
+    reason: input.reason,
+    mpesaReference: input.mpesaReference,
+    issuedBy: input.issuedBy,
+  }).returning();
 
-    return { kind: "recorded" as const, refund };
-  });
+  return { kind: "recorded" as const, refund };
 }
 
 /**

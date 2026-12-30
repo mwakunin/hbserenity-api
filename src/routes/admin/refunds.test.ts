@@ -3,11 +3,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db, { pool } from "@/db";
 import { bookings, payments, refunds } from "@/db/schema";
 import { isCheckViolation, pgConstraintName } from "@/lib/db-errors";
-import { backendPid, dayFromNow, makeProperty, nextPhone, resetDb, signIn, waitForBlockedBackend } from "@/test/helpers";
+import { app, backendPid, dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost, waitForBlockedBackend } from "@/test/helpers";
 
 describe("refunds", () => {
   let admin: TestUser;
@@ -19,9 +18,10 @@ describe("refunds", () => {
     await resetDb();
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
 
     const [booking] = await db.insert(bookings).values({
+      hostId: testHost.id,
       propertyId: property.id,
       guestId: guest.id,
       checkIn: dayFromNow(10),
@@ -33,6 +33,7 @@ describe("refunds", () => {
     bookingId = booking.id;
 
     const [payment] = await db.insert(payments).values({
+      hostId: testHost.id,
       bookingId,
       phoneNumber: guest.phoneNumber,
       amountCents: 2_700_000,
@@ -248,6 +249,7 @@ describe("refunds", () => {
     // written later.
     it("rejects a blank reference at the database, not only in Zod", async () => {
       const err = await db.insert(refunds).values({
+        hostId: testHost.id,
         paymentId,
         amountCents: 100_000,
         reason: "Bypasses validation",

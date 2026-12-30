@@ -1,9 +1,9 @@
-import { createRouter } from "@/lib/create-app";
+import { createTenantRouter } from "@/lib/create-app";
 
 import * as handlers from "./bookings.handlers";
 import * as routes from "./bookings.routes";
 
-const router = createRouter()
+const router = createTenantRouter()
   .openapi(routes.availability, handlers.availability)
   .openapi(routes.create, handlers.create)
   .openapi(routes.list, handlers.list)

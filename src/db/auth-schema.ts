@@ -14,7 +14,7 @@ import { boolean, index, pgTable, text, timestamp, uniqueIndex } from "drizzle-o
 //
 //  1. `user.role` has `.notNull()` added. The CLI emits a nullable column,
 //     which would force a null-check at every authorization site. The DB
-//     default ("guest") makes notNull safe.
+//     default ("user") makes notNull safe.
 //  2. The CLI also emits `userRelations` / `sessionRelations` /
 //     `accountRelations` at the bottom of the file. They are deleted here and
 //     redefined in schema.ts instead — a second `relations(user, ...)` would
@@ -50,8 +50,10 @@ export const user = pgTable("user", {
   // Primary login identifier — phone + OTP, not email/password.
   phoneNumber: text("phone_number").unique(),
   phoneNumberVerified: boolean("phone_number_verified"),
-  // Deviation 1: .notNull() added on top of the CLI output.
-  role: text("role").default("guest").notNull(),
+  // Deviation 1: .notNull() added on top of the CLI output. The platform's
+  // role only: `user` or `superadmin`. What someone may do for a host is in
+  // `memberships`.
+  role: text("role").default("user").notNull(),
 });
 
 export const session = pgTable(

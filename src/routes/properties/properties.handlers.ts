@@ -2,13 +2,13 @@ import { and, asc, count, desc, eq, gte, inArray, lte, notExists, sql } from "dr
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { TenantRouteHandler } from "@/lib/types";
 
-import db from "@/db";
 import { bookings, properties, propertyBlackouts } from "@/db/schema";
 import { HOLDING_STATUSES, overlapsWindow } from "@/lib/availability";
 import { ZOD_ERROR_CODES, ZOD_ERROR_MESSAGES } from "@/lib/constants";
 import { isCheckViolation, isForeignKeyViolation, pgConstraintName } from "@/lib/db-errors";
+import { isHostAdmin } from "@/middlewares/auth";
 
 import type {
   CreateRoute,
@@ -81,7 +81,8 @@ const ORDERINGS = {
   price_desc: () => [desc(properties.pricePerNightCents), asc(properties.id)],
 };
 
-export const list: AppRouteHandler<ListRoute> = async (c) => {
+export const list: TenantRouteHandler<ListRoute> = async (c) => {
+  const { db } = c.var;
   const {
     county,
     town,
@@ -96,7 +97,7 @@ export const list: AppRouteHandler<ListRoute> = async (c) => {
     limit,
   } = c.req.valid("query");
 
-  const isAdmin = c.var.user?.role === "admin";
+  const isAdmin = isHostAdmin(c);
 
   /*
    * "active" is an unconditional floor for anyone who is not an admin.
@@ -176,42 +177,42 @@ export const list: AppRouteHandler<ListRoute> = async (c) => {
 
   const where = filters.length > 0 ? and(...filters) : undefined;
 
-  const [rows, [{ total }]] = await Promise.all([
-    /*
-     * The cover is chosen by the database, and only the cover is read.
-     *
-     * `property_images_one_cover_idx` guarantees at most one cover per
-     * property but not that there is one — a host can upload photos and never
-     * pick. Ordering cover-first and falling back to the lowest `order` means
-     * a listing with pictures always shows one rather than looking photoless
-     * because nobody pressed a button; `id` only breaks a tie on `order`, so
-     * the same photo comes back on every request instead of flapping.
-     *
-     * `limit: 1` is what keeps this response bounded. Drizzle builds the
-     * relation as a lateral subquery — one row per listing, no fan-out to
-     * collapse — and the limit applies inside it, per listing. Reading whole
-     * galleries and picking in JS instead would make transfer, memory and
-     * sorting work grow with how many photos a host happened to upload, to
-     * return exactly one of them.
-     */
-    db.query.properties.findMany({
-      where,
-      with: {
-        images: {
-          limit: 1,
-          orderBy: (image, { asc, desc }) => [
-            desc(image.isCover),
-            asc(image.order),
-            asc(image.id),
-          ],
-        },
+  const [{ total }] = await db.select({ total: count() }).from(properties).where(where);
+
+  /*
+   * The cover is chosen by the database, and only the cover is read.
+   *
+   * `property_images_one_cover_idx` guarantees at most one cover per
+   * property but not that there is one — a host can upload photos and never
+   * pick. Ordering cover-first and falling back to the lowest `order` means
+   * a listing with pictures always shows one rather than looking photoless
+   * because nobody pressed a button; `id` only breaks a tie on `order`, so
+   * the same photo comes back on every request instead of flapping.
+   *
+   * `limit: 1` is what keeps this response bounded. Drizzle builds the
+   * relation as a lateral subquery — one row per listing, no fan-out to
+   * collapse — and the limit applies inside it, per listing. Reading whole
+   * galleries and picking in JS instead would make transfer, memory and
+   * sorting work grow with how many photos a host happened to upload, to
+   * return exactly one of them.
+   */
+  // One after the other, not together: a transaction is a single connection.
+  const rows = await db.query.properties.findMany({
+    where,
+    with: {
+      images: {
+        limit: 1,
+        orderBy: (image, { asc, desc }) => [
+          desc(image.isCover),
+          asc(image.order),
+          asc(image.id),
+        ],
       },
-      limit,
-      offset: (page - 1) * limit,
-      orderBy: ORDERINGS[sort](),
-    }),
-    db.select({ total: count() }).from(properties).where(where),
-  ]);
+    },
+    limit,
+    offset: (page - 1) * limit,
+    orderBy: ORDERINGS[sort](),
+  });
 
   // Same URL, different answer depending on who asked: `?status=all` returns
   // drafts to an admin and only active listings to everyone else. A shared
@@ -236,20 +237,21 @@ export const list: AppRouteHandler<ListRoute> = async (c) => {
   }, HttpStatusCodes.OK);
 };
 
-export const getOne: AppRouteHandler<GetOneRoute> = async (c) => {
+export const getOne: TenantRouteHandler<GetOneRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
 
   const property = await db.query.properties.findFirst({
     where: eq(properties.id, id),
     with: {
       images: true,
-      amenities: { with: { amenity: true } },
+      amenities: { with: { amenity: { columns: { hostId: false } } } },
     },
   });
 
   // A draft listing is visible to an admin but must 404 for everyone else,
   // so an unpublished property can't be discovered by guessing ids.
-  const isAdmin = c.var.user?.role === "admin";
+  const isAdmin = isHostAdmin(c);
   if (!property || (property.status !== "active" && !isAdmin)) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
@@ -272,14 +274,15 @@ export const getOne: AppRouteHandler<GetOneRoute> = async (c) => {
   }, HttpStatusCodes.OK);
 };
 
-export const create: AppRouteHandler<CreateRoute> = async (c) => {
+export const create: TenantRouteHandler<CreateRoute> = async (c) => {
+  const { db } = c.var;
   const input = c.req.valid("json");
 
   try {
     const [created] = await db.insert(properties).values({
       ...input,
-      // Single-host model: the authenticated admin owns what they create.
-      hostId: c.var.user!.id,
+      // The business at this address, never anything the client sent.
+      hostId: c.var.host.id,
     }).returning();
 
     return c.json(created, HttpStatusCodes.CREATED);
@@ -291,7 +294,8 @@ export const create: AppRouteHandler<CreateRoute> = async (c) => {
   }
 };
 
-export const patch: AppRouteHandler<PatchRoute> = async (c) => {
+export const patch: TenantRouteHandler<PatchRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const updates = c.req.valid("json");
 
@@ -335,7 +339,8 @@ export const patch: AppRouteHandler<PatchRoute> = async (c) => {
   return c.json(updated, HttpStatusCodes.OK);
 };
 
-export const remove: AppRouteHandler<RemoveRoute> = async (c) => {
+export const remove: TenantRouteHandler<RemoveRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
 
   const [existing] = await db.select({ id: properties.id })

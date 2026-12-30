@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import db from "@/db";
 import { bookings, properties } from "@/db/schema";
-import { dayFromNow, makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import { dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
 
 import {
   isCheckViolation,
@@ -37,6 +37,7 @@ describe("db error classification", () => {
     const guest = await signIn(nextPhone());
 
     const err = await captureError(() => db.insert(bookings).values({
+      hostId: testHost.id,
       // No such property — bookings.property_id is a restricted FK.
       propertyId: "4651e634-a530-4484-9b09-9616a28f35e3",
       guestId: guest.id,
@@ -53,10 +54,8 @@ describe("db error classification", () => {
   });
 
   it("detects a check violation (23514) and names the constraint", async () => {
-    const admin = await signIn(nextPhone(), "admin");
-
     const err = await captureError(() => db.insert(properties).values({
-      hostId: admin.id,
+      hostId: testHost.id,
       title: "Bad money",
       description: "Price that is not a whole number of shillings.",
       propertyType: "apartment",
@@ -77,9 +76,10 @@ describe("db error classification", () => {
 
   it("detects an exclusion violation (23P01)", async () => {
     const admin = await signIn(nextPhone(), "admin");
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
 
     const row = {
+      hostId: testHost.id,
       propertyId: property.id,
       guestId: admin.id,
       checkIn: dayFromNow(10),

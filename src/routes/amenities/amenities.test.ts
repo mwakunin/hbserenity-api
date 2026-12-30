@@ -1,19 +1,14 @@
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import app from "@/app";
 import db from "@/db";
 import { amenities, properties, propertyAmenities } from "@/db/schema";
-import { backendPid, makeProperty, nextPhone, resetDb, signIn, waitForBlockedBackend } from "@/test/helpers";
+import { app, backendPid, makeProperty, nextPhone, resetDb, signIn, testHost, waitForBlockedBackend } from "@/test/helpers";
 
-/**
- * `resetDb()` truncates, which takes the seeded catalogue with it — so every
- * test creates the entries it needs rather than assuming migration 0015 left
- * any behind.
- */
+/** The test host starts with none, so every test adds the entries it needs. */
 async function makeAmenities(...names: string[]) {
   return db.insert(amenities)
-    .values(names.map(name => ({ name })))
+    .values(names.map(name => ({ hostId: testHost.id, name })))
     .returning();
 }
 
@@ -79,11 +74,8 @@ describe("amenities routes", () => {
       expect(res.status).toBe(409);
     });
 
-    it.each([
-      ["a guest", "guest"],
-      ["a host", "host"],
-    ])("forbids %s from adding one", async (_label, role) => {
-      const caller = await signIn(nextPhone(), role as "guest" | "host");
+    it("forbids a guest from adding one", async () => {
+      const caller = await signIn(nextPhone());
 
       const res = await app.request("/amenities", {
         method: "post",
@@ -116,7 +108,7 @@ describe("amenities routes", () => {
 
     it("attaches them and shows them on the listing", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
       const [wifi, pool] = await makeAmenities("Wi-Fi", "Swimming pool");
 
       const res = await setFor(property.id, admin.headers, [wifi.id, pool.id]);
@@ -135,7 +127,7 @@ describe("amenities routes", () => {
     // merged instead, nothing could ever be removed.
     it("replaces the set rather than adding to it", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
       const [wifi, pool, parking] = await makeAmenities("Wi-Fi", "Swimming pool", "Parking");
 
       await setFor(property.id, admin.headers, [wifi.id, pool.id]);
@@ -147,7 +139,7 @@ describe("amenities routes", () => {
 
     it("clears them all when sent an empty list", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
       const [wifi] = await makeAmenities("Wi-Fi");
 
       await setFor(property.id, admin.headers, [wifi.id]);
@@ -161,7 +153,7 @@ describe("amenities routes", () => {
     // reason to replace a set rather than post one attachment at a time.
     it("is idempotent when the same set is sent twice", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
       const [wifi, pool] = await makeAmenities("Wi-Fi", "Swimming pool");
 
       await setFor(property.id, admin.headers, [wifi.id, pool.id]);
@@ -180,7 +172,7 @@ describe("amenities routes", () => {
     // would turn that into a constraint violation.
     it("ignores a repeated id instead of failing on the unique index", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
       const [wifi] = await makeAmenities("Wi-Fi");
 
       const res = await setFor(property.id, admin.headers, [wifi.id, wifi.id, wifi.id]);
@@ -193,7 +185,7 @@ describe("amenities routes", () => {
     // one was wrong otherwise.
     it("422s an id that is not in the catalogue, and changes nothing", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
       const [wifi] = await makeAmenities("Wi-Fi");
 
       await setFor(property.id, admin.headers, [wifi.id]);
@@ -225,7 +217,7 @@ describe("amenities routes", () => {
      */
     it("waits for a transaction holding the property lock", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       let finished = false;
       let finishedWhileLocked: boolean | null = null;
@@ -264,13 +256,9 @@ describe("amenities routes", () => {
       expect(res.status).toBe(404);
     });
 
-    it.each([
-      ["a guest", "guest"],
-      ["a host", "host"],
-    ])("forbids %s from setting them", async (_label, role) => {
-      const admin = await signIn(nextPhone(), "admin");
-      const caller = await signIn(nextPhone(), role as "guest" | "host");
-      const property = await makeProperty(admin.id);
+    it("forbids a guest from setting them", async () => {
+      const caller = await signIn(nextPhone());
+      const property = await makeProperty();
       const [wifi] = await makeAmenities("Wi-Fi");
 
       const res = await setFor(property.id, caller.headers, [wifi.id]);
@@ -282,7 +270,7 @@ describe("amenities routes", () => {
     // leaving rows pointing at nothing.
     it("drops the attachments when the property is deleted", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
       const [wifi] = await makeAmenities("Wi-Fi");
 
       await setFor(property.id, admin.headers, [wifi.id]);

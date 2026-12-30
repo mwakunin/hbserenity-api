@@ -3,10 +3,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
-import db from "@/db";
+import db, { appDb } from "@/db";
 import { bookings, payments, refunds } from "@/db/schema";
-import { dayFromNow, makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
 
 describe("admin payments list", () => {
   let admin: TestUser;
@@ -17,7 +16,7 @@ describe("admin payments list", () => {
     await resetDb();
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
     propertyId = property.id;
   });
 
@@ -31,6 +30,7 @@ describe("admin payments list", () => {
   ) {
     dayOffset += 4;
     const [booking] = await db.insert(bookings).values({
+      hostId: testHost.id,
       propertyId,
       guestId: guest.id,
       checkIn: dayFromNow(dayOffset),
@@ -41,6 +41,7 @@ describe("admin payments list", () => {
     }).returning();
 
     const [payment] = await db.insert(payments).values({
+      hostId: testHost.id,
       bookingId: booking.id,
       phoneNumber: guest.phoneNumber,
       amountCents,
@@ -57,6 +58,7 @@ describe("admin payments list", () => {
 
   async function refund(paymentId: string, amountCents: number) {
     await db.insert(refunds).values({
+      hostId: testHost.id,
       paymentId,
       amountCents,
       reason: "Guest cancelled after payment",
@@ -234,12 +236,13 @@ describe("admin payments list", () => {
     it("reads all three queries inside one repeatable-read snapshot", async () => {
       await attempt(1_000_000, "success");
 
-      const spy = vi.spyOn(db, "transaction");
+      const spy = vi.spyOn(appDb, "transaction");
       try {
         expect((await list()).status).toBe(200);
 
-        expect(spy).toHaveBeenCalledTimes(1);
-        expect(spy.mock.calls[0][1]).toEqual({
+        // The first transaction reads the caller's role at this host.
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(spy.mock.calls[1][1]).toEqual({
           isolationLevel: "repeatable read",
           accessMode: "read only",
         });

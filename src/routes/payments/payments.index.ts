@@ -1,12 +1,20 @@
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
-import { createRouter } from "@/lib/create-app";
+import { createHostRouter, createRouter, createTenantRouter } from "@/lib/create-app";
+import { MPESA_ACK } from "@/lib/mpesa";
 
 import * as handlers from "./payments.handlers";
 import * as routes from "./payments.routes";
 
-const router = createRouter()
-  .openapi(routes.initiate, handlers.initiate)
+const router = createTenantRouter()
+  .openapi(routes.listForBooking, handlers.listForBooking);
+
+/** Behind `withHost`: a transaction per step (middlewares/tenant.ts). */
+export const paymentsInSteps = createHostRouter()
+  .openapi(routes.initiate, handlers.initiate);
+
+/** Safaricom's. Not at a host's address: the token in the path says whose. */
+export const paymentCallback = createRouter()
   .openapi(
     routes.callback,
     handlers.callback,
@@ -19,14 +27,9 @@ const router = createRouter()
     // endless retry loop. Acknowledge and drop it instead; the handler already
     // treats every payload as untrusted, so nothing is lost by not parsing it.
     (result, c) => {
-      if (!result.success) {
-        return c.json(
-          { ResultCode: 0, ResultDesc: "Accepted" },
-          HttpStatusCodes.OK,
-        );
-      }
+      if (!result.success)
+        return c.json(MPESA_ACK, HttpStatusCodes.OK);
     },
-  )
-  .openapi(routes.listForBooking, handlers.listForBooking);
+  );
 
 export default router;

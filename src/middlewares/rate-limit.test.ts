@@ -247,7 +247,7 @@ describe("rate limits applied to real endpoints", () => {
   it("does not throttle the M-Pesa callback", async () => {
     // Safaricom retries, and dropping a callback loses track of real money.
     for (let i = 0; i < 20; i += 1) {
-      const res = await realApp.request("/mpesa/callback", {
+      const res = await realApp.request("/mpesa/callback/a-token-nobody-has", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ Body: { stkCallback: { CheckoutRequestID: "x", ResultCode: 1 } } }),

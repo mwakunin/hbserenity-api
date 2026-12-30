@@ -10,8 +10,9 @@ import {
   tooManyRequestsSchema,
   unauthorizedSchema,
 } from "@/lib/constants";
-import { requireAuth, requireRole } from "@/middlewares/auth";
+import { requireAuth, requireMembershipRole } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { withTenant } from "@/middlewares/tenant";
 
 import {
   insertAmenitySchema,
@@ -22,7 +23,7 @@ import {
 
 const tags = ["Amenities"];
 
-const adminOnly = () => [requireAuth, requireRole("admin"), rateLimits.write()];
+const adminOnly = () => [requireAuth, rateLimits.write(), withTenant, requireMembershipRole("admin")];
 
 export const list = createRoute({
   path: "/amenities",
@@ -34,7 +35,7 @@ export const list = createRoute({
     + "attached to a property, whether or not any listing has it. This is what "
     + "populates a picker in the admin editor; the amenities a particular "
     + "listing has come back on `GET /properties/{id}`.",
-  middleware: [rateLimits.read()],
+  middleware: [rateLimits.read(), withTenant],
   responses: {
     [HttpStatusCodes.TOO_MANY_REQUESTS]: jsonContent(tooManyRequestsSchema, "Rate limit exceeded"),
     [HttpStatusCodes.OK]: jsonContent(listAmenitiesResponseSchema, "The catalogue"),
