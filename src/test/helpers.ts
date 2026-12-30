@@ -1,6 +1,6 @@
 import type { SQL } from "drizzle-orm";
 
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { once } from "node:events";
 
 import type { HostStatus, MembershipRole } from "@/db/schema";
@@ -371,4 +371,32 @@ let emailCounter = 0;
 export function nextEmail() {
   emailCounter += 1;
   return `guest${emailCounter}@example.test`;
+}
+
+/**
+ * Takes somebody's access away while they are asking for something: `ask` has
+ * passed the check on who may do it, and is waiting, when the removal is saved.
+ */
+export async function whileLosingAccess(
+  person: Pick<TestUser, "id">,
+  ask: () => Response | Promise<Response>,
+  host: Pick<CurrentHost, "id"> = testHost,
+): Promise<Response> {
+  let asking: Promise<Response> | undefined;
+
+  await db.transaction(async (tx) => {
+    // What removing somebody does (routes/staff).
+    await tx.select({ id: hosts.id }).from(hosts).where(eq(hosts.id, host.id)).for("update");
+    await tx.update(memberships)
+      .set({ isActive: false })
+      .where(and(eq(memberships.userId, person.id), eq(memberships.hostId, host.id)));
+
+    const holder = await backendPid(tx);
+    asking = Promise.resolve(ask());
+
+    if (!await waitForBlockedBackend(holder))
+      throw new Error("The request did not wait for the removal");
+  });
+
+  return asking!;
 }

@@ -7,6 +7,7 @@ import type { HostRouteHandler, TenantRouteHandler } from "@/lib/types";
 
 import { properties, propertyImages } from "@/db/schema";
 import { isUniqueViolation } from "@/lib/db-errors";
+import { requireStillAdmin } from "@/lib/host-admins";
 import {
   deleteFile,
   getFile,
@@ -147,6 +148,8 @@ export const attach: HostRouteHandler<AttachRoute> = async (c) => {
 
   try {
     const created = await asHost(async (tx) => {
+      await requireStillAdmin(tx, host.id, c.var.user!.id);
+
       // One cover per property. Cleared first so the partial unique index sees
       // a single candidate; two concurrent requests still cannot both win,
       // which is what the index is for.

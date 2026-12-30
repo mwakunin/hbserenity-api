@@ -4,8 +4,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { TestUser } from "@/test/helpers";
 
 import db from "@/db";
-import { hosts, memberships } from "@/db/schema";
-import { addMembership, app, at, backendPid, makeHost, nextEmail, nextPhone, resetDb, signIn, signUpWithEmail, testHost, waitForBlockedBackend } from "@/test/helpers";
+import { memberships } from "@/db/schema";
+import { addMembership, app, at, makeHost, nextEmail, nextPhone, resetDb, signIn, signUpWithEmail, testHost, whileLosingAccess } from "@/test/helpers";
 
 function send(method: string, path: string, headers: object, body: unknown) {
   return app.request(path, {
@@ -101,28 +101,15 @@ describe("staff routes", () => {
     expect(active).toHaveLength(1);
   });
 
-  /*
-   * Their request has passed the check on who may do this, and is waiting when
-   * the removal is saved. Each of these would outlast the removal.
-   */
+  // Each of these would outlast the removal.
   describe("somebody whose access is taken away while they are asking", () => {
     async function whileBeingRemoved(ask: (them: { id: string; email: string; headers: object }) => Promise<Response>) {
       const email = nextEmail();
-      const { headers } = await signUpWithEmail(email);
+      const person = await signUpWithEmail(email);
       const { id } = await (await send("POST", "/staff", admin.headers, { email })).json();
+      const res = await whileLosingAccess(person, async () => ask({ id, email, headers: person.headers }));
 
-      let asking: Promise<Response> | undefined;
-
-      await db.transaction(async (tx) => {
-        await tx.select({ id: hosts.id }).from(hosts).where(eq(hosts.id, testHost.id)).for("update");
-        await tx.update(memberships).set({ isActive: false }).where(eq(memberships.id, id));
-
-        const holder = await backendPid(tx);
-        asking = ask({ id, email, headers });
-        expect(await waitForBlockedBackend(holder)).toBe(true);
-      });
-
-      return { id, status: (await asking!).status };
+      return { id, status: res.status };
     }
 
     it.each<[string, Parameters<typeof whileBeingRemoved>[0]]>([

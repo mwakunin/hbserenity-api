@@ -9,6 +9,7 @@ import env from "@/env";
 import { billing, lastBookingDay, paysByMpesa, planState, takesBookings } from "@/lib/billing";
 import { generateCallbackToken } from "@/lib/crypto";
 import { fieldError } from "@/lib/field-error";
+import { requireStillAdmin } from "@/lib/host-admins";
 import { MAX_ADDRESSES_PER_HOST, moveHost } from "@/lib/host-sites";
 import { deleteFile, getFile, imagekitEnabled, isInLogoFolder, isOwnCdnUrl, LOGO_FOLDER, uploadAuth } from "@/lib/imagekit";
 import { getAccessToken, MpesaError } from "@/lib/mpesa";
@@ -61,6 +62,8 @@ export const getOne: TenantRouteHandler<GetOneRoute> = async (c) => {
 export const patch: TenantRouteHandler<PatchRoute> = async (c) => {
   const { db, host } = c.var;
 
+  await requireStillAdmin(db, host.id, c.var.user!.id);
+
   const [row] = await db.update(hosts)
     .set(c.req.valid("json"))
     .where(eq(hosts.id, host.id))
@@ -93,6 +96,9 @@ export const getMpesa: TenantRouteHandler<GetMpesaRoute> = async (c) => {
 
 /** A prompt lasts about a minute. This leaves room for its result to arrive. */
 const PAYMENT_UNDER_WAY_MS = 5 * 60 * 1000;
+
+/** How long a host waits for their open payments before new keys are saved. */
+export const SETTLE_WAIT_MS = 10 * 1000;
 
 export const saveMpesa: HostRouteHandler<SaveMpesaRoute> = async (c) => {
   const { asHost, host } = c.var;
@@ -127,18 +133,24 @@ export const saveMpesa: HostRouteHandler<SaveMpesaRoute> = async (c) => {
   // here: Safaricom does not answer for them on another number. Whatever it
   // cannot say now is left on the attention list, because a host has to be able
   // to replace keys that have stopped working.
-  try {
-    await reconcilePayments({ host, asHost }, c.var.logger);
-  }
-  catch (err) {
-    c.var.logger.error({ err, hostId: host.id }, "Could not settle open payments before the keys changed");
-  }
+  //
+  // Nor do they wait long for it. Each question can take Safaricom half a
+  // minute, and the rest can be asked after the change, because the sweep keeps
+  // the account it began with.
+  const settling = reconcilePayments({ host, asHost }, c.var.logger).catch(err =>
+    c.var.logger.error({ err, hostId: host.id }, "Could not settle open payments before the keys changed"));
+
+  await Promise.race([
+    settling,
+    new Promise(resolve => setTimeout(resolve, SETTLE_WAIT_MS)),
+  ]);
 
   const saved = await asHost(async (tx) => {
+    await requireStillAdmin(tx, host.id, c.var.user!.id);
+
     const [current] = await tx.select({ token: hosts.mpesaCallbackToken })
       .from(hosts)
-      .where(eq(hosts.id, host.id))
-      .for("update");
+      .where(eq(hosts.id, host.id));
 
     // A payment too recent to have been settled above. `initiate` holds this row
     // while it records one, so none can slip in between.
@@ -203,10 +215,11 @@ async function replaceLogo(
   const { asHost, host, logger } = c.var;
 
   const { saved, former } = await asHost(async (tx) => {
+    await requireStillAdmin(tx, host.id, c.var.user!.id);
+
     const [current] = await tx.select({ fileId: hosts.logoFileId })
       .from(hosts)
-      .where(eq(hosts.id, host.id))
-      .for("update");
+      .where(eq(hosts.id, host.id));
     const [saved] = await tx.update(hosts).set(logo).where(eq(hosts.id, host.id)).returning(PUBLIC_COLUMNS);
 
     return { saved, former: current.fileId };
@@ -258,7 +271,7 @@ export const removeLogo: HostRouteHandler<RemoveLogoRoute> = async (c) => {
 
 export const moveSite: HostRouteHandler<MoveSiteRoute> = async (c) => {
   const { subdomain } = c.req.valid("json");
-  const outcome = await moveHost(c.var.host.id, subdomain, MAX_ADDRESSES_PER_HOST);
+  const outcome = await moveHost(c.var.host.id, subdomain, c.var.user!.id);
 
   if (outcome === "moved")
     return c.json({ subdomain }, HttpStatusCodes.OK);

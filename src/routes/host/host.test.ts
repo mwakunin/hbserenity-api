@@ -7,7 +7,8 @@ import db from "@/db";
 import { bookings, hosts, payments } from "@/db/schema";
 import { resetTokenCache } from "@/lib/mpesa";
 import { loadMpesaAccount } from "@/lib/mpesa-account";
-import { addMembership, app, at, dayFromNow, makeHost, makeProperty, nextPhone, resetDb, scopeOf, signIn, testHost } from "@/test/helpers";
+import { SETTLE_WAIT_MS } from "@/routes/host/host.handlers";
+import { addMembership, app, at, dayFromNow, makeHost, makeProperty, nextPhone, resetDb, scopeOf, signIn, testHost, whileLosingAccess } from "@/test/helpers";
 
 const KEYS = {
   shortcode: "400200",
@@ -43,7 +44,10 @@ describe("host routes", () => {
     admin = await signIn(nextPhone(), "admin");
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
 
   describe("the public profile", () => {
     it("tells a visitor whose site it is, and nothing more", async () => {
@@ -114,6 +118,27 @@ describe("host routes", () => {
       expect(row.paidUntil).toBeNull();
       expect(res.status).toBe(200);
       expect((await res.json()).subdomain).toBe(testHost.subdomain);
+    });
+  });
+
+  describe("somebody whose access is taken away while they are asking", () => {
+    it("cannot change how guests reach the host", async () => {
+      const res = await whileLosingAccess(admin, () => send("PATCH", "/host", admin.headers, { phone: "0712345678" }));
+
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ message: "Forbidden" });
+      expect((await (await app.request("/host")).json()).phone).toBeNull();
+    });
+
+    it("cannot have guests pay another number", async () => {
+      safaricomAnswers(200);
+
+      const res = await whileLosingAccess(admin, () => send("PUT", "/host/mpesa", admin.headers, KEYS));
+
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ message: "Forbidden" });
+      const [row] = await db.select().from(hosts).where(eq(hosts.id, testHost.id));
+      expect(row.mpesaShortcode).toBe("174379");
     });
   });
 
@@ -269,6 +294,34 @@ describe("host routes", () => {
         expect(asked).toEqual([["stkpushquery", "174379"]]);
         const [after] = await db.select().from(bookings).where(eq(bookings.id, booking.id));
         expect(after.status).toBe("confirmed");
+      });
+
+      it("stops waiting for Safaricom, and still settles every payment on the old number", async () => {
+        const answering = Promise.withResolvers<void>();
+        const asked = safaricomKnows(0, () => answering.promise);
+        await guestIsPaying(minutesAgo(6), "ws_slow");
+        await guestIsPaying(minutesAgo(7), "ws_next");
+        const statuses = async () => (await db.select().from(bookings)).map(b => b.status);
+
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        let saved: Response;
+        try {
+          const saving = Promise.resolve(send("PUT", "/host/mpesa", admin.headers, KEYS));
+          while (asked.length === 0)
+            await new Promise(resolve => setImmediate(resolve));
+          vi.advanceTimersByTime(SETTLE_WAIT_MS);
+          saved = await saving;
+        }
+        finally {
+          vi.useRealTimers();
+        }
+
+        expect(saved.status).toBe(200);
+        expect(await statuses()).toEqual(["pending_payment", "pending_payment"]);
+
+        answering.resolve();
+        await vi.waitFor(async () => expect(await statuses()).toEqual(["confirmed", "confirmed"]));
+        expect(asked).toEqual([["stkpushquery", "174379"], ["stkpushquery", "174379"]]);
       });
 
       it("lets a host replace keys that no longer work, whatever is still open", async () => {

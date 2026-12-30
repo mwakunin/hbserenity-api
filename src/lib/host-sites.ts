@@ -9,6 +9,7 @@ import { amenities, hostAddresses, hosts, memberships, user } from "@/db/schema"
 import { STARTING_AMENITIES } from "./amenities";
 import { trialEnd } from "./billing";
 import { isUniqueViolation } from "./db-errors";
+import { requireStillAdmin } from "./host-admins";
 import { RESERVED_SUBDOMAINS } from "./subdomain";
 
 /**
@@ -103,11 +104,14 @@ export async function openHost(
 /**
  * Moves a host's site. Their old address keeps leading to it, and they can move
  * back: a name that was theirs is never another host's (`host_addresses`).
+ *
+ * With `adminId`, that person must still run the host and is held to the limit.
+ * The operator leaves it out.
  */
 export async function moveHost(
   hostId: string,
   subdomain: string,
-  maxAddresses = Number.POSITIVE_INFINITY,
+  adminId?: string,
 ): Promise<"moved" | "taken" | "too_many" | "no_such_host"> {
   try {
     return await db.transaction(async (tx) => {
@@ -116,11 +120,14 @@ export async function moveHost(
       if (!host)
         return "no_such_host";
 
+      if (adminId)
+        await requireStillAdmin(tx, hostId, adminId);
+
       const theirs = await tx.select({ subdomain: hostAddresses.subdomain })
         .from(hostAddresses)
         .where(eq(hostAddresses.hostId, hostId));
 
-      if (theirs.length >= maxAddresses && !theirs.some(row => row.subdomain === subdomain))
+      if (adminId && theirs.length >= MAX_ADDRESSES_PER_HOST && !theirs.some(row => row.subdomain === subdomain))
         return "too_many";
 
       await tx.update(hosts).set({ subdomain }).where(eq(hosts.id, hostId));

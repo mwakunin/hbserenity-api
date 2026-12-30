@@ -4,9 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TestUser } from "@/test/helpers";
 
 import db from "@/db";
-import { hosts } from "@/db/schema";
+import { hosts, memberships } from "@/db/schema";
 import { MAX_ADDRESSES_PER_HOST } from "@/lib/host-sites";
-import { addMembership, app, at, makeHost, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
+import { addMembership, app, at, makeHost, nextPhone, resetDb, signIn, testHost, whileLosingAccess } from "@/test/helpers";
 
 const CDN = "https://ik.imagekit.io/hbserenity-test";
 
@@ -117,6 +117,19 @@ describe("how a host's site looks, and where it is", () => {
       expect((await send("PUT", "/host/logo", { fileId: "second" })).status).toBe(200);
     });
 
+    it("stays when whoever is changing it loses their access meanwhile", async () => {
+      const deleted = imageKit({ first: logoPath("a.png"), second: logoPath("b.png") });
+      await send("PUT", "/host/logo", { fileId: "first" });
+
+      expect((await whileLosingAccess(admin, () => send("PUT", "/host/logo", { fileId: "second" }))).status).toBe(403);
+      expect((await profile()).logoUrl).toBe(`${CDN}${logoPath("a.png")}`);
+
+      await db.update(memberships).set({ isActive: true });
+      expect((await whileLosingAccess(admin, () => send("DELETE", "/host/logo"))).status).toBe(403);
+      expect((await profile()).logoUrl).toBe(`${CDN}${logoPath("a.png")}`);
+      expect(deleted).toEqual([]);
+    });
+
     // Saving a logo deletes the one before, so accepting any file at all would
     // let a host destroy another's, or a photo of their own homes.
     it("is only ever a file uploaded as this host's logo", async () => {
@@ -171,6 +184,16 @@ describe("how a host's site looks, and where it is", () => {
 
       await db.update(hosts).set({ subdomain: "theirs-now" }).where(eq(hosts.id, other.id));
       expect((await move("theirs")).status).toBe(409);
+      expect((await profile()).subdomain).toBe(testHost.subdomain);
+    });
+
+    it("stays when whoever is moving it loses their access meanwhile", async () => {
+      // Running another host is no reason to be let through at this one.
+      await addMembership(admin.id, (await makeHost()).id);
+
+      const res = await whileLosingAccess(admin, () => move("mine-now"));
+
+      expect(res.status).toBe(403);
       expect((await profile()).subdomain).toBe(testHost.subdomain);
     });
 

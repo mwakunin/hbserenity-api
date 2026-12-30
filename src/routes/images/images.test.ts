@@ -18,6 +18,7 @@ import {
   resetDb,
   signIn,
   testHost,
+  whileLosingAccess,
 } from "@/test/helpers";
 
 const ENDPOINT = "https://ik.imagekit.io/hbserenity-test";
@@ -310,6 +311,13 @@ describe("property images", () => {
 
       expect(res.status).toBe(201);
       expect((await res.json()).url).toBe(imageUrl("canonical.jpg"));
+    });
+
+    it("adds nothing for somebody who loses their access meanwhile", async () => {
+      const res = await whileLosingAccess(admin, () => attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" }));
+
+      expect(res.status).toBe(403);
+      expect(await db.select().from(propertyImages)).toHaveLength(0);
     });
 
     // Storing an unverified pair would be worse than refusing the request.

@@ -316,9 +316,10 @@ Migration `0016` moves a database from one business to many hosts, and the
 versions on either side of it do not work with each other's database. So this
 release needs the site to be down for a few minutes, unlike an ordinary one:
 
-1. **Take the website down, and leave the old API running.** No new payment can
-   start, while Safaricom can still answer the ones already sent. It answers to
-   `/mpesa/callback`, which the new version does not have.
+1. **Take the website down, and leave the old API running**, with your proxy
+   letting nothing but `/mpesa/callback` through to it. No new payment can start,
+   even for somebody calling the API directly, while Safaricom can still answer
+   the ones already sent. The new version does not have that path.
 2. **After five minutes, run the old version's reconciliation**, until it reports
    no unresolved payments. The new version has no paybill keys until step 7, so
    it cannot ask Safaricom about anything left over.

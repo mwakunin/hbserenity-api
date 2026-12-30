@@ -73,6 +73,12 @@ owner. `env.ts` refuses to boot if two connections share a role.
 bookings unless that host's admins add them. Guests need no membership, and one
 account works at every host.
 
+**A change that would outlast somebody's access asks again.** The membership is
+read when the request begins, and they can be removed while it waits. So who has
+access, and whatever is on the host itself (paybill, address, logo, contacts),
+is changed after `requireStillAdmin` (`lib/host-admins.ts`), called first in the
+transaction that writes.
+
 **M-Pesa is per host.** The number, keys and callback token are on the host's row;
 the keys are encrypted (`lib/crypto.ts`) and no endpoint returns them. With a
 till, `mpesa_till` is what the guest pays and `mpesa_shortcode` is the number of
