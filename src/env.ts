@@ -255,10 +255,22 @@ export const EnvSchema = z.object({
      * So it fails at boot. A missing username is refused too: libpq would fill
      * it in from the environment, for all three alike, and there would be
      * nothing here to compare.
+     *
+     * In test it is the test database's three, which the transform below puts in
+     * place of the others.
      */
+    const inUse = input.NODE_ENV === "test"
+      ? ["TEST_DATABASE_URL", "TEST_APP_DATABASE_URL", "TEST_AUTH_DATABASE_URL"] as const
+      : ["DATABASE_URL", "APP_DATABASE_URL", "AUTH_DATABASE_URL"] as const;
+
     const seen = new Map<string, string>();
-    for (const key of ["DATABASE_URL", "APP_DATABASE_URL", "AUTH_DATABASE_URL"] as const) {
-      const role = dsnPart(input[key], "username");
+    for (const key of inUse) {
+      const dsn = input[key];
+      // Only a test one can be missing here, and that is reported above.
+      if (!dsn)
+        continue;
+
+      const role = dsnPart(dsn, "username");
       const usedBy = role ? seen.get(role) : undefined;
 
       if (!role || usedBy) {

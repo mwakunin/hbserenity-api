@@ -103,35 +103,37 @@ describe("one host and another", () => {
     expect(Object.values(totals).every(v => v === 0)).toBe(true);
   });
 
-  it.each<[string, string, () => string, unknown?]>([
-    ["open the home", "GET", () => `/properties/${theirs.property.id}`],
-    ["edit the home", "PATCH", () => `/properties/${theirs.property.id}`, { title: "Mine now" }],
-    ["delete the home", "DELETE", () => `/properties/${theirs.property.id}`],
-    ["see its free dates", "GET", () => `/properties/${theirs.property.id}/availability?from=${dayFromNow(1)}&to=${dayFromNow(9)}`],
-    ["price a stay in it", "GET", () => `/properties/${theirs.property.id}/quote?checkIn=${dayFromNow(1)}&checkOut=${dayFromNow(3)}`],
-    ["read its reviews", "GET", () => `/properties/${theirs.property.id}/reviews`],
-    ["see its rates", "GET", () => `/properties/${theirs.property.id}/rate-overrides`],
-    ["see its photos", "GET", () => `/properties/${theirs.property.id}/images`],
-    ["upload a photo to it", "POST", () => `/properties/${theirs.property.id}/images/upload-auth`, { fileName: "a.jpg" }],
-    ["change its photo", "PATCH", () => `/property-images/${theirs.image.id}`, { isCover: true }],
-    ["delete its photo", "DELETE", () => `/property-images/${theirs.image.id}`],
-    ["unblock its dates", "DELETE", () => `/blackouts/${theirs.blackout.id}`],
-    ["drop its rate", "DELETE", () => `/rate-overrides/${theirs.rate.id}`],
-    ["read the booking", "GET", () => `/bookings/${theirs.booking.id}`],
-    ["cancel the booking", "POST", () => `/bookings/${theirs.booking.id}/cancel`, {}],
-    ["read the booking's payments", "GET", () => `/bookings/${theirs.booking.id}/payments`],
-    ["refund the payment", "POST", () => `/admin/payments/${theirs.payment.id}/refunds`, { amountCents: 100_000, mpesaReference: "SDJ4H2K1LN", reason: "Not mine" }],
-    ["read the refunds", "GET", () => `/admin/payments/${theirs.payment.id}/refunds`],
-  ])("does not let an admin %s", async (_case, method, path, body) => {
+  // The number is what the people it belongs to are answered. Their home has a
+  // booking, so it cannot be deleted even by them.
+  it.each<[string, string, number, () => string, unknown?]>([
+    ["open the home", "GET", 200, () => `/properties/${theirs.property.id}`],
+    ["edit the home", "PATCH", 200, () => `/properties/${theirs.property.id}`, { title: "Mine now" }],
+    ["delete the home", "DELETE", 409, () => `/properties/${theirs.property.id}`],
+    ["see its free dates", "GET", 200, () => `/properties/${theirs.property.id}/availability?from=${dayFromNow(1)}&to=${dayFromNow(9)}`],
+    ["price a stay in it", "GET", 200, () => `/properties/${theirs.property.id}/quote?checkIn=${dayFromNow(1)}&checkOut=${dayFromNow(3)}`],
+    ["read its reviews", "GET", 200, () => `/properties/${theirs.property.id}/reviews`],
+    ["see its rates", "GET", 200, () => `/properties/${theirs.property.id}/rate-overrides`],
+    ["see its photos", "GET", 200, () => `/properties/${theirs.property.id}/images`],
+    ["upload a photo to it", "POST", 200, () => `/properties/${theirs.property.id}/images/upload-auth`, { fileName: "a.jpg" }],
+    ["change its photo", "PATCH", 200, () => `/property-images/${theirs.image.id}`, { isCover: true }],
+    ["delete its photo", "DELETE", 204, () => `/property-images/${theirs.image.id}`],
+    ["unblock its dates", "DELETE", 204, () => `/blackouts/${theirs.blackout.id}`],
+    ["drop its rate", "DELETE", 204, () => `/rate-overrides/${theirs.rate.id}`],
+    ["read the booking", "GET", 200, () => `/bookings/${theirs.booking.id}`],
+    ["cancel the booking", "POST", 200, () => `/bookings/${theirs.booking.id}/cancel`, {}],
+    ["read the booking's payments", "GET", 200, () => `/bookings/${theirs.booking.id}/payments`],
+    ["refund the payment", "POST", 201, () => `/admin/payments/${theirs.payment.id}/refunds`, { amountCents: 100_000, mpesaReference: "SDJ4H2K1LN", reason: "Not mine" }],
+    ["read the refunds", "GET", 200, () => `/admin/payments/${theirs.payment.id}/refunds`],
+  ])("does not let an admin %s", async (_case, method, theirAnswer, path, body) => {
     const res = await send(method, path(), admin, body);
     expect(res.status).toBe(404);
 
-    // The same request from the people it belongs to finds the record.
-    // Otherwise a wrong path in this table would pass as a refusal.
+    // The same request from the people it belongs to works. Otherwise a wrong
+    // path in this table would pass as a refusal.
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 })));
     const keeper = await signIn(nextPhone());
     await addMembership(keeper.id, other.id);
-    expect((await send(method, path(), keeper, body, other)).status).not.toBe(404);
+    expect((await send(method, path(), keeper, body, other)).status).toBe(theirAnswer);
   });
 
   it.each([
