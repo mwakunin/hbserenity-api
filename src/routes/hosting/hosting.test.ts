@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { TestUser } from "@/test/helpers";
 
 import db from "@/db";
-import { hosts } from "@/db/schema";
+import { hosts, memberships } from "@/db/schema";
 import { STARTING_AMENITIES } from "@/lib/amenities";
 import { addDays, todayInBusinessZone } from "@/lib/dates";
 import { addMembership, app, at, makeHost, nextEmail, resetDb, signUpWithEmail, testHost } from "@/test/helpers";
@@ -103,6 +103,21 @@ describe("opening a site of one's own", () => {
     ]);
 
     expect(last.map(res => res.status).sort()).toEqual([201, 409]);
+  });
+
+  it("counts the sites somebody opened, not those they were let into", async () => {
+    for (let i = 0; i < 3; i += 1)
+      await addMembership(person.id, (await makeHost()).id);
+
+    expect((await open({ name: "My first", subdomain: "my-first" })).status).toBe(201);
+  });
+
+  it("still counts one they no longer run", async () => {
+    for (const subdomain of ["one-site", "two-site", "three-site"])
+      await open({ name: "Mine", subdomain });
+    await db.update(memberships).set({ isActive: false }).where(eq(memberships.userId, person.id));
+
+    expect((await open({ name: "Four", subdomain: "four-site" })).status).toBe(409);
   });
 
   it("lists the sites somebody runs, and only those they still do", async () => {

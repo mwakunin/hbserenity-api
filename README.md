@@ -58,7 +58,7 @@ each one their first admin with `POST /superadmin/hosts/{id}/staff`. After that
 a host's admins manage their own staff.
 
 Anybody with an account can also open a site for themselves, with `POST /hosts`.
-They are its admin at once, and one person can run up to three they opened.
+They are its admin at once, and one person can open up to three.
 
 ## Every host has their own address
 

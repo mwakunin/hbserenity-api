@@ -19,7 +19,10 @@ import { RESERVED_SUBDOMAINS } from "./subdomain";
  * person may do it.
  */
 
-/** How many sites one person can open. The operator can open more for them. */
+/**
+ * How many sites one person can open. Those they were given access to do not
+ * count, and the operator can open more for them.
+ */
 export const MAX_HOSTS_PER_PERSON = 3;
 
 /**
@@ -66,14 +69,18 @@ export async function openHost(
       if (ownerId) {
         // Locked, or two requests at once would each count one site too few.
         await tx.select({ id: user.id }).from(user).where(eq(user.id, ownerId)).for("update");
-        const theirs = await tx.$count(memberships, eq(memberships.userId, ownerId));
+        const theirs = await tx.$count(hosts, eq(hosts.openedBy, ownerId));
 
         if (theirs >= MAX_HOSTS_PER_PERSON)
           return "too_many";
       }
 
       const [host] = await tx.insert(hosts)
-        .values({ ...details, paidUntil: details.status === "trial" ? trialEnd() : null })
+        .values({
+          ...details,
+          paidUntil: details.status === "trial" ? trialEnd() : null,
+          openedBy: ownerId,
+        })
         .returning({ id: hosts.id });
 
       await tx.insert(amenities).values(

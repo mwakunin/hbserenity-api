@@ -158,6 +158,12 @@ export const hosts = pgTable(
     /** The last billing email sent, as `<paid_until>:<notice>`, so each goes once. */
     billingNotice: text("billing_notice"),
 
+    /**
+     * Who opened the site themselves, which is limited per person. Null when the
+     * operator did. It says nothing about who runs it: that is `memberships`.
+     */
+    openedBy: text("opened_by").references(() => user.id, { onDelete: "set null" }),
+
     // Guests pay each host directly, on the host's own number. Money never
     // passes through the platform's account.
     /** Their paybill or, when they take payment on a till, its store number. */

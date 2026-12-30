@@ -216,7 +216,7 @@ describe("host routes", () => {
 
     /** Safaricom only answers for a payment on the paybill it was made to. */
     describe("while a guest is paying", () => {
-      async function guestIsPaying(createdAt: Date) {
+      async function guestIsPaying(createdAt: Date, checkoutRequestId?: string) {
         const property = await makeProperty();
         const guest = await signIn(nextPhone());
         const [booking] = await db.insert(bookings).values({
@@ -234,9 +234,82 @@ describe("host routes", () => {
           amountCents: 100_000,
           phoneNumber: "+254712345678",
           pushDispatchedAt: createdAt,
+          checkoutRequestId,
           createdAt,
         });
+        return { booking, guest };
       }
+
+      const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60 * 1000);
+
+      /** Safaricom, taking payments. Keeps what it was asked, as `[path, shortcode]`. */
+      function safaricomKnows(resultCode: number, onQuery: () => Promise<unknown> = async () => {}) {
+        const asked: [string, string][] = [];
+        vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+          const path = new URL(String(input)).pathname;
+          if (path.startsWith("/oauth"))
+            return Response.json({ access_token: "tok", expires_in: "3599" });
+
+          asked.push([path.split("/")[2], JSON.parse(String(init!.body)).BusinessShortCode]);
+          if (path.includes("stkpushquery")) {
+            await onQuery();
+            return Response.json({ ResultCode: String(resultCode), ResultDesc: "Said so" });
+          }
+          return Response.json({ ResponseCode: "0", CheckoutRequestID: "ws_new", MerchantRequestID: "m_new" });
+        }));
+        return asked;
+      }
+
+      it("first settles a payment whose result never came, on the number it was made to", async () => {
+        const asked = safaricomKnows(0);
+        const { booking } = await guestIsPaying(minutesAgo(6), "ws_late");
+
+        expect((await send("PUT", "/host/mpesa", admin.headers, KEYS)).status).toBe(200);
+
+        expect(asked).toEqual([["stkpushquery", "174379"]]);
+        const [after] = await db.select().from(bookings).where(eq(bookings.id, booking.id));
+        expect(after.status).toBe("confirmed");
+      });
+
+      it("lets a host replace keys that no longer work, whatever is still open", async () => {
+        safaricomKnows(0);
+        await guestIsPaying(minutesAgo(6), "ws_late");
+        await db.update(hosts).set({ mpesaCredentials: "not-something-we-encrypted" }).where(eq(hosts.id, testHost.id));
+
+        expect((await send("PUT", "/host/mpesa", admin.headers, KEYS)).status).toBe(200);
+      });
+
+      it("waits for a payment that is being recorded at that moment", async () => {
+        safaricomKnows(0);
+        const { booking } = await guestIsPaying(minutesAgo(60));
+
+        // What `initiate` does: read the account, hold it, record the attempt.
+        const saving = await scopeOf().asHost(async (tx) => {
+          await loadMpesaAccount(tx, testHost.id, { hold: true });
+          const answer = Promise.resolve(send("PUT", "/host/mpesa", admin.headers, KEYS));
+          await new Promise(resolve => setTimeout(resolve, 500));
+          await tx.update(payments).set({ createdAt: new Date() }).where(eq(payments.bookingId, booking.id));
+          return { answer };
+        });
+
+        expect((await saving.answer).status).toBe(409);
+      });
+
+      it("prompts the guest on the new number if it changed as they pressed pay", async () => {
+        // Their last attempt is asked about first, and the keys change just then.
+        let changed: Promise<Response> | undefined;
+        const asked = safaricomKnows(1032, async () => {
+          changed ??= Promise.resolve(send("PUT", "/host/mpesa", admin.headers, KEYS));
+          if (asked.length === 1)
+            expect((await changed).status).toBe(200);
+        });
+        const { booking, guest } = await guestIsPaying(minutesAgo(6), "ws_old");
+
+        const res = await send("POST", `/bookings/${booking.id}/pay`, guest.headers, {});
+
+        expect(res.status).toBe(202);
+        expect(asked.at(-1)).toEqual(["stkpush", KEYS.shortcode]);
+      });
 
       it("waits", async () => {
         safaricomAnswers(200);

@@ -14,6 +14,7 @@ import { deleteFile, getFile, imagekitEnabled, isInLogoFolder, isOwnCdnUrl, LOGO
 import { getAccessToken, MpesaError } from "@/lib/mpesa";
 import { sealCredentials } from "@/lib/mpesa-account";
 import { normalizeKenyanPhone } from "@/lib/phone";
+import { reconcilePayments } from "@/lib/reconciliation";
 import { startSubscriptionPayment } from "@/lib/subscriptions";
 
 import type {
@@ -122,14 +123,25 @@ export const saveMpesa: HostRouteHandler<SaveMpesaRoute> = async (c) => {
     );
   }
 
+  // Payments still open are settled first, while the keys they were made with are
+  // here: Safaricom does not answer for them on another number. Whatever it
+  // cannot say now is left on the attention list, because a host has to be able
+  // to replace keys that have stopped working.
+  try {
+    await reconcilePayments({ host, asHost }, c.var.logger);
+  }
+  catch (err) {
+    c.var.logger.error({ err, hostId: host.id }, "Could not settle open payments before the keys changed");
+  }
+
   const saved = await asHost(async (tx) => {
     const [current] = await tx.select({ token: hosts.mpesaCallbackToken })
       .from(hosts)
       .where(eq(hosts.id, host.id))
       .for("update");
 
-    // Safaricom only answers for a payment on the number it was made to, so
-    // changing keys now would leave that guest's payment unconfirmed.
+    // A payment too recent to have been settled above. `initiate` holds this row
+    // while it records one, so none can slip in between.
     const [underWay] = await tx.select({ id: payments.id })
       .from(payments)
       .where(and(
