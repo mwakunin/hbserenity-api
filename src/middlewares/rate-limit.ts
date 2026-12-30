@@ -134,11 +134,17 @@ export const rateLimits = {
   /** Sign-in, sign-up, OTP. Brute force and account enumeration. */
   auth: () => rateLimit({ points: 10, duration: 60, keyPrefix: "auth" }),
 
+  /** "Am I signed in?", asked by every page. Counted apart from sign-in. */
+  authRead: () => rateLimit({ points: 120, duration: 60, keyPrefix: "auth-read" }),
+
   /** STK push. Every call costs money and rings a real phone. */
   payment: () => rateLimit({ points: 5, duration: 300, keyPrefix: "pay" }),
 
   /** Creating bookings and blackouts — cheap, but writes. */
   write: () => rateLimit({ points: 30, duration: 60, keyPrefix: "write" }),
+
+  /** Opening a site. Each one takes an address nobody else can then have. */
+  openSite: () => rateLimit({ points: 10, duration: 3600, keyPrefix: "open-site" }),
 
   /** Public browsing. Generous; this is the traffic we actually want. */
   read: () => rateLimit({ points: 120, duration: 60, keyPrefix: "read" }),

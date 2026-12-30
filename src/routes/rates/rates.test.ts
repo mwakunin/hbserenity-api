@@ -3,10 +3,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db from "@/db";
 import { properties } from "@/db/schema";
-import { backendPid, makeProperty, nextPhone, resetDb, signIn, waitForBlockedBackend } from "@/test/helpers";
+import { app, backendPid, makeProperty, nextPhone, resetDb, signIn, waitForBlockedBackend } from "@/test/helpers";
 
 /** Fixed dates so weekday arithmetic is stable: 10th is a Thursday. */
 const THU = "2026-09-10";
@@ -22,7 +21,7 @@ describe("seasonal rates", () => {
     await resetDb();
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id, {
+    const property = await makeProperty({
       pricePerNightCents: 800_000,
       cleaningFeeCents: 150_000,
       weekendPriceCents: 1_000_000,
@@ -197,7 +196,7 @@ describe("seasonal rates", () => {
     });
 
     it("404s a property that is not bookable", async () => {
-      const draft = await makeProperty(admin.id, { status: "draft" });
+      const draft = await makeProperty({ status: "draft" });
       const res = await app.request(
         `/properties/${draft.id}/quote?checkIn=${THU}&checkOut=${SUN}`,
       );
@@ -330,7 +329,7 @@ describe("seasonal rates", () => {
     });
 
     it("does not block a write to a different property", async () => {
-      const other = await makeProperty(admin.id, { title: "Elsewhere" });
+      const other = await makeProperty({ title: "Elsewhere" });
 
       await db.transaction(async (tx) => {
         await tx.select({ id: properties.id })

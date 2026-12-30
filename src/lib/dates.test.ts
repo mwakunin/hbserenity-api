@@ -1,6 +1,27 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { startOfBusinessDay, todayInBusinessZone } from "./dates";
+import { addDays, addMonths, startOfBusinessDay, todayInBusinessZone } from "./dates";
+
+describe("counting forward", () => {
+  it.each([
+    ["2026-06-15", 30, "2026-07-15"],
+    ["2026-12-31", 1, "2027-01-01"],
+    ["2026-06-15", -15, "2026-05-31"],
+  ])("adds days: %s and %i", (from, days, expected) => {
+    expect(addDays(from, days)).toBe(expected);
+  });
+
+  it.each([
+    ["2026-06-15", 1, "2026-07-15"],
+    ["2026-11-15", 3, "2027-02-15"],
+    // A month without that day ends on its last one, not in the next month.
+    ["2026-01-31", 1, "2026-02-28"],
+    ["2028-01-31", 1, "2028-02-29"],
+    ["2026-08-31", 1, "2026-09-30"],
+  ])("adds months: %s and %i", (from, months, expected) => {
+    expect(addMonths(from, months)).toBe(expected);
+  });
+});
 
 /**
  * Kenya is UTC+3, so for the first three hours of each Kenyan day UTC still

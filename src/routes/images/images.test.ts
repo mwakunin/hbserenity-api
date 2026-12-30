@@ -1,13 +1,23 @@
 import { eq } from "drizzle-orm";
+import { Buffer } from "node:buffer";
 import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db from "@/db";
 import { propertyImages } from "@/db/schema";
-import { makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import {
+  addMembership,
+  app,
+  at,
+  makeHost,
+  makeProperty,
+  nextPhone,
+  resetDb,
+  signIn,
+  testHost,
+} from "@/test/helpers";
 
 const ENDPOINT = "https://ik.imagekit.io/hbserenity-test";
 
@@ -26,7 +36,7 @@ function imageUrl(name: string) {
 function mockImageKit(files: Record<string, string> = {
   "file-a": imageUrl("a.jpg"),
   "file-b": imageUrl("b.jpg"),
-}) {
+}, folder = `/hosts/${testHost.id}/home`) {
   const fn = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
     const requested = String(input);
     const details = requested.match(/\/files\/([^/]+)\/details$/);
@@ -39,7 +49,7 @@ function mockImageKit(files: Record<string, string> = {
         return new Response(JSON.stringify({ message: "No file found" }), { status: 404 });
 
       return new Response(
-        JSON.stringify({ fileId: id, url, filePath: new URL(url).pathname }),
+        JSON.stringify({ fileId: id, url, filePath: `${folder}/${url.split("/").at(-1)}` }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
     }
@@ -63,7 +73,7 @@ describe("property images", () => {
     await resetDb();
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
     propertyId = property.id;
     mockImageKit();
   });
@@ -78,14 +88,29 @@ describe("property images", () => {
     });
   }
 
-  const uploadAuthFor = (user: TestUser, id = propertyId) =>
+  const uploadAuthFor = (user: TestUser, id = propertyId, body: object = { fileName: "a.jpg" }) =>
     app.request(`/properties/${id}/images/upload-auth`, {
       method: "POST",
-      headers: user.headers,
+      headers: { "content-type": "application/json", ...user.headers },
+      body: JSON.stringify(body),
     });
 
+  /** What a token says, once its signature is shown to be ImageKit's kind. */
+  function readToken(token: string) {
+    const [header, payload, signature] = token.split(".");
+
+    // Recomputed here rather than trusting the handler's own arithmetic: a
+    // signature ImageKit rejects makes every upload fail.
+    expect(signature).toBe(
+      createHmac("sha256", "private_test_key").update(`${header}.${payload}`).digest("base64url"),
+    );
+
+    const read = (part: string) => JSON.parse(Buffer.from(part, "base64url").toString());
+    return { header: read(header), payload: read(payload) };
+  }
+
   describe("upload credentials", () => {
-    // The signature authorises an upload into the account, so who can get one
+    // The token authorises an upload into the account, so who can get one
     // matters as much as whether it is correct.
     it("401s anonymously and 403s a guest", async () => {
       const anon = await app.request(`/properties/${propertyId}/images/upload-auth`, {
@@ -100,26 +125,54 @@ describe("property images", () => {
       expect(res.status).toBe(404);
     });
 
-    it("signs the token and expiry the way ImageKit verifies them", async () => {
+    it("signs a token the way ImageKit's V2 upload verifies it", async () => {
       const res = await uploadAuthFor(admin);
       expect(res.status).toBe(200);
 
       const auth = await res.json();
-      expect(auth.publicKey).toBe("public_test_key");
-      expect(auth.urlEndpoint).toBe(ENDPOINT);
+      expect(auth.uploadUrl).toBe("https://upload.imagekit.io/api/v2/files/upload");
 
-      // Recomputed here rather than trusting the handler's own arithmetic: a
-      // signature ImageKit rejects makes every upload fail.
-      const expected = createHmac("sha1", "private_test_key")
-        .update(auth.token + auth.expire)
-        .digest("hex");
-      expect(auth.signature).toBe(expected);
+      const { header } = readToken(auth.fields.token);
+      expect(header).toEqual({ alg: "HS256", typ: "JWT", kid: "public_test_key" });
+    });
+
+    // The whole point of V2. A parameter left out of the token is one the
+    // browser is free to choose, and every host shares this account.
+    it("signs every field of the upload, so none can be changed", async () => {
+      const { fields: { token, ...fields } } = await (await uploadAuthFor(admin)).json();
+      const { payload: { iat, exp, ...signed } } = readToken(token);
+
+      expect(signed).toEqual(fields);
+      expect(exp).toBeGreaterThan(iat);
+      expect(fields).toEqual({
+        fileName: "a.jpg",
+        folder: `/hosts/${testHost.id}/${propertyId}`,
+        useUniqueFileName: "true",
+        overwriteFile: "false",
+      });
+    });
+
+    it.each([
+      ["../../other/a.jpg", "_.._other_a.jpg"],
+      ["/hosts/other/a.jpg", "_hosts_other_a.jpg"],
+      ["sitting room (1).jpg", "sitting_room__1_.jpg"],
+      ["...", "photo"],
+    ])("keeps a file called %s inside the folder", async (fileName, expected) => {
+      const { fields } = await (await uploadAuthFor(admin, propertyId, { fileName })).json();
+
+      expect(fields.fileName).toBe(expected);
+      expect(fields.folder).toBe(`/hosts/${testHost.id}/${propertyId}`);
+    });
+
+    it("422s without a file name", async () => {
+      expect((await uploadAuthFor(admin, propertyId, {})).status).toBe(422);
     });
 
     it("expires the credentials within minutes, not hours", async () => {
-      const { expire } = await (await uploadAuthFor(admin)).json();
+      const { expire, fields } = await (await uploadAuthFor(admin)).json();
       const secondsAway = expire - Math.floor(Date.now() / 1000);
 
+      expect(readToken(fields.token).payload.exp).toBe(expire);
       expect(secondsAway).toBeGreaterThan(0);
       expect(secondsAway).toBeLessThanOrEqual(15 * 60);
     });
@@ -148,6 +201,37 @@ describe("property images", () => {
       "http://ik.imagekit.io/hbserenity-test/a.jpg",
     ])("422s a url that is not on this account's endpoint: %s", async (url) => {
       const res = await attach(admin, { url, fileId: "file-x" });
+      expect(res.status).toBe(422);
+    });
+
+    // Removing a photo deletes its file, so attaching another host's file would
+    // be a way to destroy it. The url is on the endpoint and matches the id, so
+    // only the folder gives it away.
+    it("422s a file from another host's folder, and lets that host attach it", async () => {
+      const other = await makeHost();
+      const theirs = await makeProperty({ hostId: other.id });
+      mockImageKit(undefined, `/hosts/${other.id}/${theirs.id}`);
+
+      const res = await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
+      expect(res.status).toBe(422);
+      expect(await db.select().from(propertyImages)).toHaveLength(0);
+
+      const owner = await signIn(nextPhone());
+      await addMembership(owner.id, other.id);
+      const own = await app.request(`/properties/${theirs.id}/images`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...owner.headers, ...at(other) },
+        body: JSON.stringify({ url: imageUrl("a.jpg"), fileId: "file-a" }),
+      });
+      expect(own.status).toBe(201);
+    });
+
+    // One host's id can begin with another's only if the check stops short of
+    // the slash.
+    it("422s a folder whose name merely starts the same", async () => {
+      mockImageKit(undefined, `/hosts/${testHost.id}-other/home`);
+
+      const res = await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
       expect(res.status).toBe(422);
     });
 

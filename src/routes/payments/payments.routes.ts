@@ -1,4 +1,4 @@
-import { createRoute } from "@hono/zod-openapi";
+import { createRoute, z } from "@hono/zod-openapi";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import { jsonContent, jsonContentRequired } from "stoker/openapi/helpers";
 import { createErrorSchema, IdUUIDParamsSchema } from "stoker/openapi/schemas";
@@ -6,6 +6,7 @@ import { createErrorSchema, IdUUIDParamsSchema } from "stoker/openapi/schemas";
 import { conflictSchema, notFoundSchema, tooManyRequestsSchema, unauthorizedSchema } from "@/lib/constants";
 import { requireAuth } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { withHost, withTenant } from "@/middlewares/tenant";
 
 import {
   initiatePaymentResponseSchema,
@@ -26,7 +27,7 @@ export const initiate = createRoute({
     "Prompts the guest's handset for a PIN. Returns as soon as Safaricom "
     + "accepts the request — the booking is NOT confirmed here. Confirmation "
     + "happens when the callback arrives and is verified against Safaricom.",
-  middleware: [requireAuth, rateLimits.payment()],
+  middleware: [requireAuth, rateLimits.payment(), withHost],
   request: {
     params: IdUUIDParamsSchema,
     body: jsonContentRequired(initiatePaymentSchema, "Optional paying number"),
@@ -40,7 +41,7 @@ export const initiate = createRoute({
     [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "Booking not found"),
     [HttpStatusCodes.CONFLICT]: jsonContent(
       conflictSchema,
-      "Already paid, not payable, or a push is already in flight",
+      "Already paid, not payable, a push is already in flight, or this host takes no M-Pesa yet",
     ),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(initiatePaymentSchema),
@@ -58,16 +59,19 @@ export const initiate = createRoute({
 });
 
 export const callback = createRoute({
-  path: "/mpesa/callback",
+  path: "/mpesa/callback/{token}",
   method: "post",
   tags,
   summary: "Safaricom STK push result callback",
   description:
-    "Public and unauthenticated — Safaricom does not sign callbacks. The "
+    "Public and unauthenticated — Safaricom does not sign callbacks. Each "
+    + "host has their own address, and the token in it decides whose payment "
+    + "this can be. The "
     + "payload is treated as a hint, never as proof: the outcome is confirmed "
     + "by querying Safaricom directly before any booking changes state. "
     + "Always answers 200, because any other status makes Safaricom retry.",
   request: {
+    params: z.object({ token: z.string() }),
     body: jsonContentRequired(mpesaCallbackSchema, "Safaricom's callback envelope"),
   },
   responses: {
@@ -83,7 +87,7 @@ export const listForBooking = createRoute({
   description:
     "Every STK push attempt, newest first. Retries are separate rows, so this "
     + "is the full audit trail rather than just the current state.",
-  middleware: [requireAuth, rateLimits.read()],
+  middleware: [requireAuth, rateLimits.read(), withTenant],
   request: {
     params: IdUUIDParamsSchema,
   },

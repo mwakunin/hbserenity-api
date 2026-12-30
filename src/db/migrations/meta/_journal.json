@@ -113,6 +113,27 @@
       "when": 1788369324526,
       "tag": "0015_seed_amenity_catalogue",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1798549586185,
+      "tag": "0016_many_hosts",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1798549700598,
+      "tag": "0017_tenant_rls",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798572679867,
+      "tag": "0018_host_sites",
+      "breakpoints": true
     }
   ]
 }

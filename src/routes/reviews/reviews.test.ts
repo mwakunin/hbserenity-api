@@ -3,10 +3,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db from "@/db";
 import { bookings, reviews } from "@/db/schema";
-import { dayFromNow, makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
 
 describe("reviews", () => {
   let admin: TestUser;
@@ -18,10 +17,11 @@ describe("reviews", () => {
     await resetDb();
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
     propertyId = property.id;
 
     const [booking] = await db.insert(bookings).values({
+      hostId: testHost.id,
       propertyId,
       guestId: guest.id,
       checkIn: dayFromNow(-10),
@@ -128,7 +128,7 @@ describe("reviews", () => {
     });
 
     it("ignores a client-supplied propertyId", async () => {
-      const elsewhere = await makeProperty(admin.id, { title: "Somewhere else" });
+      const elsewhere = await makeProperty({ title: "Somewhere else" });
       const res = await post(guest, bookingId, {
         rating: 5,
         propertyId: elsewhere.id,
@@ -180,6 +180,7 @@ describe("reviews", () => {
     // hide a booking that has no review.
     it("returns one row per booking either way", async () => {
       const [second] = await db.insert(bookings).values({
+        hostId: testHost.id,
         propertyId,
         guestId: guest.id,
         checkIn: dayFromNow(-30),
@@ -232,6 +233,7 @@ describe("reviews", () => {
       const ratings = [5, 4, 3, 2, 1];
       for (const rating of ratings) {
         const [b] = await db.insert(bookings).values({
+          hostId: testHost.id,
           propertyId,
           guestId: guest.id,
           checkIn: dayFromNow(-40 - rating),
@@ -255,6 +257,7 @@ describe("reviews", () => {
     it("rounds the average to one decimal", async () => {
       for (const rating of [5, 4]) {
         const [b] = await db.insert(bookings).values({
+          hostId: testHost.id,
           propertyId,
           guestId: guest.id,
           checkIn: dayFromNow(-60 - rating),
@@ -271,7 +274,7 @@ describe("reviews", () => {
     });
 
     it("only counts reviews for the property asked about", async () => {
-      const elsewhere = await makeProperty(admin.id, { title: "Other place" });
+      const elsewhere = await makeProperty({ title: "Other place" });
       await post(guest, bookingId, { rating: 5 });
 
       const { summary } = await (await app.request(`/properties/${elsewhere.id}/reviews`)).json();
@@ -289,6 +292,7 @@ describe("reviews", () => {
     // was unreachable and no stay could ever be reviewed.
     it("marks a finished stay completed, making it reviewable", async () => {
       const [b] = await db.insert(bookings).values({
+        hostId: testHost.id,
         propertyId,
         guestId: guest.id,
         checkIn: dayFromNow(-5),
@@ -311,6 +315,7 @@ describe("reviews", () => {
 
     it("leaves a stay that has not finished alone", async () => {
       const [b] = await db.insert(bookings).values({
+        hostId: testHost.id,
         propertyId,
         guestId: guest.id,
         checkIn: dayFromNow(5),
@@ -331,6 +336,7 @@ describe("reviews", () => {
 
     it("does not complete a cancelled booking", async () => {
       const [b] = await db.insert(bookings).values({
+        hostId: testHost.id,
         propertyId,
         guestId: guest.id,
         checkIn: dayFromNow(-5),

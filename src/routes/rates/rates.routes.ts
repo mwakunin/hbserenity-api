@@ -10,8 +10,9 @@ import {
   tooManyRequestsSchema,
   unauthorizedSchema,
 } from "@/lib/constants";
-import { requireAuth, requireRole } from "@/middlewares/auth";
+import { requireAuth, requireMembershipRole } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { withTenant } from "@/middlewares/tenant";
 
 import {
   createRateOverrideSchema,
@@ -23,7 +24,7 @@ import {
 
 const tags = ["Rates"];
 
-const adminOnly = () => [requireAuth, requireRole("admin"), rateLimits.write()];
+const adminOnly = () => [requireAuth, rateLimits.write(), withTenant, requireMembershipRole("admin")];
 
 export const createOverride = createRoute({
   path: "/rate-overrides",
@@ -104,7 +105,7 @@ export const quote = createRoute({
     "Public. Breaks the price down per night and says why each rate applied, "
     + "so a seasonal premium is visible before booking rather than after "
     + "being charged. This is the same calculation the booking uses.",
-  middleware: [rateLimits.read()],
+  middleware: [rateLimits.read(), withTenant],
   request: {
     params: IdUUIDParamsSchema,
     query: quoteQuerySchema,

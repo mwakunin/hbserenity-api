@@ -31,7 +31,11 @@ describe("the OpenAPI document", () => {
       "/properties/{id}/images",
       "/bookings",
       "/bookings/{id}/cancel",
-      "/mpesa/callback",
+      "/mpesa/callback/{token}",
+      "/host",
+      "/hosts",
+      "/staff",
+      "/superadmin/hosts",
       "/admin/payments/reconcile",
     ]) {
       expect(paths).toContain(path);

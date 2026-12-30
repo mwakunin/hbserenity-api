@@ -1,9 +1,8 @@
 import { createRoute, z } from "@hono/zod-openapi";
-import { sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import { jsonContent } from "stoker/openapi/helpers";
 
-import db from "@/db";
+import { checkConnections } from "@/db";
 import { createRouter } from "@/lib/create-app";
 
 const HealthSchema = z.object({
@@ -31,15 +30,11 @@ const router = createRouter()
       },
     }),
     async (c) => {
-      let database: "up" | "down" = "up";
+      const { up, errors } = await checkConnections();
+      const database = up ? "up" as const : "down" as const;
 
-      try {
-        await db.execute(sql`select 1`);
-      }
-      catch (err) {
-        database = "down";
-        c.var.logger.error({ err }, "health check: database unreachable");
-      }
+      if (!up)
+        c.var.logger.error({ errors }, "health check: database unreachable");
 
       const body = {
         status: database === "up" ? "ok" as const : "degraded" as const,

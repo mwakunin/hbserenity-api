@@ -2,15 +2,16 @@ import { and, asc, count, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { TenantRouteHandler } from "@/lib/types";
 
-import db from "@/db";
-import { bookings, properties, propertyBlackouts, propertyRateOverrides, reviews, user } from "@/db/schema";
+import { bookings, hosts, properties, propertyBlackouts, propertyRateOverrides, reviews, user } from "@/db/schema";
 import { HOLDING_STATUSES, overlapsWindow } from "@/lib/availability";
+import { takesBookings } from "@/lib/billing";
 import { todayInBusinessZone } from "@/lib/dates";
 import { isExclusionViolation } from "@/lib/db-errors";
 import { notifyBookingCancelled } from "@/lib/notifications";
 import { calculateBookingTotal } from "@/lib/pricing";
+import { isHostAdmin } from "@/middlewares/auth";
 
 import type {
   AvailabilityRoute,
@@ -28,7 +29,8 @@ import type {
 // simultaneous requests can both pass an application-level availability
 // check, but only one can win this.
 
-export const availability: AppRouteHandler<AvailabilityRoute> = async (c) => {
+export const availability: TenantRouteHandler<AvailabilityRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const { from, to } = c.req.valid("query");
 
@@ -45,21 +47,20 @@ export const availability: AppRouteHandler<AvailabilityRoute> = async (c) => {
 
   // Half-open overlap test: a range [start, end) intersects the window
   // [from, to) when start < to AND end > from.
-  const [booked, blacked] = await Promise.all([
-    db.select({ start: bookings.checkIn, end: bookings.checkOut })
-      .from(bookings)
-      .where(and(
-        eq(bookings.propertyId, id),
-        inArray(bookings.status, [...HOLDING_STATUSES]),
-        overlapsWindow(bookings.checkIn, bookings.checkOut, from, to),
-      )),
-    db.select({ start: propertyBlackouts.startDate, end: propertyBlackouts.endDate })
-      .from(propertyBlackouts)
-      .where(and(
-        eq(propertyBlackouts.propertyId, id),
-        overlapsWindow(propertyBlackouts.startDate, propertyBlackouts.endDate, from, to),
-      )),
-  ]);
+  const booked = await db.select({ start: bookings.checkIn, end: bookings.checkOut })
+    .from(bookings)
+    .where(and(
+      eq(bookings.propertyId, id),
+      inArray(bookings.status, [...HOLDING_STATUSES]),
+      overlapsWindow(bookings.checkIn, bookings.checkOut, from, to),
+    ));
+
+  const blacked = await db.select({ start: propertyBlackouts.startDate, end: propertyBlackouts.endDate })
+    .from(propertyBlackouts)
+    .where(and(
+      eq(propertyBlackouts.propertyId, id),
+      overlapsWindow(propertyBlackouts.startDate, propertyBlackouts.endDate, from, to),
+    ));
 
   const unavailable = [
     ...booked.map(r => ({ ...r, reason: "booked" as const })),
@@ -69,9 +70,28 @@ export const availability: AppRouteHandler<AvailabilityRoute> = async (c) => {
   return c.json({ propertyId: id, from, to, unavailable }, HttpStatusCodes.OK);
 };
 
-export const create: AppRouteHandler<CreateRoute> = async (c) => {
+export const create: TenantRouteHandler<CreateRoute> = async (c) => {
+  const { db } = c.var;
   const { propertyId, checkIn, checkOut, guestCount } = c.req.valid("json");
   const caller = c.var.user!;
+
+  // A booking holds its nights until it is paid for or called off, so one that
+  // nobody can pay for would keep them off sale. Nor does a host take new ones
+  // when their own plan has run out (lib/billing.ts).
+  const [host] = await db.select({
+    shortcode: hosts.mpesaShortcode,
+    status: hosts.status,
+    paidUntil: hosts.paidUntil,
+  })
+    .from(hosts)
+    .where(eq(hosts.id, c.var.host.id));
+
+  if (!takesBookings(host)) {
+    return c.json(
+      { message: "This host is not taking bookings online at the moment. Please contact them to book." },
+      HttpStatusCodes.CONFLICT,
+    );
+  }
 
   try {
     const result = await db.transaction(async (tx) => {
@@ -147,6 +167,7 @@ export const create: AppRouteHandler<CreateRoute> = async (c) => {
       );
 
       const [booking] = await tx.insert(bookings).values({
+        hostId: c.var.host.id,
         propertyId,
         guestId: caller.id,
         checkIn,
@@ -200,74 +221,75 @@ export const create: AppRouteHandler<CreateRoute> = async (c) => {
   }
 };
 
-export const list: AppRouteHandler<ListRoute> = async (c) => {
+export const list: TenantRouteHandler<ListRoute> = async (c) => {
+  const { db } = c.var;
   const { status, page, limit } = c.req.valid("query");
   const caller = c.var.user!;
 
   const filters = [];
 
-  // A guest may only ever see their own bookings.
-  if (caller.role !== "admin")
+  // A guest may only ever see their own bookings, and only those with this host.
+  if (!isHostAdmin(c))
     filters.push(eq(bookings.guestId, caller.id));
   if (status)
     filters.push(eq(bookings.status, status));
 
   const where = filters.length > 0 ? and(...filters) : undefined;
 
-  const [rows, [{ total }]] = await Promise.all([
+  /*
+   * Columns are listed rather than spread, and the join takes the guest's
+   * display name only. `guestId` on its own cannot be rendered: a host's
+   * dashboard would need a request per row to print who booked, and a
+   * guest's own trips list would show a uuid.
+   *
+   * Naming the columns also means a column added to `bookings` later has to
+   * be added here deliberately, rather than appearing in the response the
+   * day it lands — the same reason the payment history avoids a bare
+   * select. `user` carries an email and a phone number that nothing on this
+   * endpoint needs.
+   */
+  const rows = await db.select({
+    id: bookings.id,
+    hostId: bookings.hostId,
+    propertyId: bookings.propertyId,
+    guestId: bookings.guestId,
+    guestName: user.name,
+    checkIn: bookings.checkIn,
+    checkOut: bookings.checkOut,
+    guestCount: bookings.guestCount,
+    status: bookings.status,
+    totalAmountCents: bookings.totalAmountCents,
+    currency: bookings.currency,
+    cancelledAt: bookings.cancelledAt,
+    cancellationReason: bookings.cancellationReason,
+    cancelledBy: bookings.cancelledBy,
     /*
-     * Columns are listed rather than spread, and the join takes the guest's
-     * display name only. `guestId` on its own cannot be rendered: a host's
-     * dashboard would need a request per row to print who booked, and a
-     * guest's own trips list would show a uuid.
+     * Whether the stay has been reviewed, so a trips list can decide
+     * whether to offer the form. `reviews_booking_idx` is unique, so
+     * submitting and reading the 409 was the only way to find out — a fine
+     * answer to a race, a poor one to a question.
      *
-     * Naming the columns also means a column added to `bookings` later has to
-     * be added here deliberately, rather than appearing in the response the
-     * day it lands — the same reason the payment history avoids a bare
-     * select. `user` carries an email and a phone number that nothing on this
-     * endpoint needs.
+     * A left join, not a subquery: one review per booking is a uniqueness
+     * guarantee, so this cannot fan out and repeat a booking.
      */
-    db.select({
-      id: bookings.id,
-      propertyId: bookings.propertyId,
-      guestId: bookings.guestId,
-      guestName: user.name,
-      checkIn: bookings.checkIn,
-      checkOut: bookings.checkOut,
-      guestCount: bookings.guestCount,
-      status: bookings.status,
-      totalAmountCents: bookings.totalAmountCents,
-      currency: bookings.currency,
-      cancelledAt: bookings.cancelledAt,
-      cancellationReason: bookings.cancellationReason,
-      cancelledBy: bookings.cancelledBy,
-      /*
-       * Whether the stay has been reviewed, so a trips list can decide
-       * whether to offer the form. `reviews_booking_idx` is unique, so
-       * submitting and reading the 409 was the only way to find out — a fine
-       * answer to a race, a poor one to a question.
-       *
-       * A left join, not a subquery: one review per booking is a uniqueness
-       * guarantee, so this cannot fan out and repeat a booking.
-       */
-      hasReview: sql<boolean>`${reviews.id} IS NOT NULL`,
-      createdAt: bookings.createdAt,
-      updatedAt: bookings.updatedAt,
-    })
-      .from(bookings)
-      .leftJoin(reviews, eq(reviews.bookingId, bookings.id))
-      // Inner: `bookings.guestId` is NOT NULL and references `user`, so a
-      // booking without one cannot exist. A left join would quietly turn a
-      // broken row into a booking with a null name instead of failing loudly.
-      .innerJoin(user, eq(user.id, bookings.guestId))
-      .where(where)
-      .limit(limit)
-      .offset((page - 1) * limit)
-      // Two bookings created in the same transaction share a timestamp,
-      // which offset pagination cannot order stably on its own.
-      .orderBy(asc(bookings.createdAt), asc(bookings.id)),
-    db.select({ total: count() }).from(bookings).where(where),
-  ]);
+    hasReview: sql<boolean>`${reviews.id} IS NOT NULL`,
+    createdAt: bookings.createdAt,
+    updatedAt: bookings.updatedAt,
+  })
+    .from(bookings)
+    .leftJoin(reviews, eq(reviews.bookingId, bookings.id))
+    // Inner: `bookings.guestId` is NOT NULL and references `user`, so a
+    // booking without one cannot exist. A left join would quietly turn a
+    // broken row into a booking with a null name instead of failing loudly.
+    .innerJoin(user, eq(user.id, bookings.guestId))
+    .where(where)
+    .limit(limit)
+    .offset((page - 1) * limit)
+    // Two bookings created in the same transaction share a timestamp,
+    // which offset pagination cannot order stably on its own.
+    .orderBy(asc(bookings.createdAt), asc(bookings.id));
+
+  const [{ total }] = await db.select({ total: count() }).from(bookings).where(where);
 
   return c.json({
     data: rows,
@@ -275,7 +297,8 @@ export const list: AppRouteHandler<ListRoute> = async (c) => {
   }, HttpStatusCodes.OK);
 };
 
-export const getOne: AppRouteHandler<GetOneRoute> = async (c) => {
+export const getOne: TenantRouteHandler<GetOneRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const caller = c.var.user!;
 
@@ -297,7 +320,7 @@ export const getOne: AppRouteHandler<GetOneRoute> = async (c) => {
 
   // 404 rather than 403 for someone else's booking — don't confirm that an id
   // exists to a caller who has no business knowing.
-  if (!row || (caller.role !== "admin" && row.booking.guestId !== caller.id)) {
+  if (!row || (!isHostAdmin(c) && row.booking.guestId !== caller.id)) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,
@@ -309,7 +332,8 @@ export const getOne: AppRouteHandler<GetOneRoute> = async (c) => {
   return c.json({ ...row.booking, review: row.review }, HttpStatusCodes.OK);
 };
 
-export const cancel: AppRouteHandler<CancelRoute> = async (c) => {
+export const cancel: TenantRouteHandler<CancelRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   // The body is optional: cancelling an unpaid hold needs no explanation, so
   // a bare POST is valid and arrives here as undefined.
@@ -318,7 +342,7 @@ export const cancel: AppRouteHandler<CancelRoute> = async (c) => {
 
   const [booking] = await db.select().from(bookings).where(eq(bookings.id, id));
 
-  if (!booking || (caller.role !== "admin" && booking.guestId !== caller.id)) {
+  if (!booking || (!isHostAdmin(c) && booking.guestId !== caller.id)) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,
@@ -387,12 +411,14 @@ export const cancel: AppRouteHandler<CancelRoute> = async (c) => {
   // Money already taken is not returned here — refunds are recorded by hand.
   // A successful payment against a cancelled booking is what puts it on
   // GET /admin/payments/attention, which is where the refund gets decided.
-  await notifyBookingCancelled(cancelled.id, c.var.logger);
+  c.var.afterCommit(asHost =>
+    notifyBookingCancelled({ host: c.var.host, asHost }, cancelled.id, c.var.logger));
 
   return c.json(cancelled, HttpStatusCodes.OK);
 };
 
-export const createBlackout: AppRouteHandler<CreateBlackoutRoute> = async (c) => {
+export const createBlackout: TenantRouteHandler<CreateBlackoutRoute> = async (c) => {
+  const { db } = c.var;
   const { propertyId, startDate, endDate, reason } = c.req.valid("json");
 
   try {
@@ -423,7 +449,7 @@ export const createBlackout: AppRouteHandler<CreateBlackoutRoute> = async (c) =>
         return { kind: "booked" as const };
 
       const [created] = await tx.insert(propertyBlackouts)
-        .values({ propertyId, startDate, endDate, reason })
+        .values({ hostId: c.var.host.id, propertyId, startDate, endDate, reason })
         .returning();
 
       return { kind: "created" as const, blackout: created };
@@ -455,7 +481,8 @@ export const createBlackout: AppRouteHandler<CreateBlackoutRoute> = async (c) =>
   }
 };
 
-export const listBlackouts: AppRouteHandler<ListBlackoutsRoute> = async (c) => {
+export const listBlackouts: TenantRouteHandler<ListBlackoutsRoute> = async (c) => {
+  const { db } = c.var;
   const { propertyId, from, to, page, limit } = c.req.valid("query");
 
   const filters = [];
@@ -479,18 +506,17 @@ export const listBlackouts: AppRouteHandler<ListBlackoutsRoute> = async (c) => {
 
   const where = filters.length > 0 ? and(...filters) : undefined;
 
-  const [data, [{ total }]] = await Promise.all([
-    db.select()
-      .from(propertyBlackouts)
-      .where(where)
-      .limit(limit)
-      .offset((page - 1) * limit)
-      // `id` breaks a tie on `startDate`. Ordering by a non-unique column
-      // alone leaves offset pagination no stable order, so a row can
-      // appear on two pages or on neither.
-      .orderBy(asc(propertyBlackouts.startDate), asc(propertyBlackouts.id)),
-    db.select({ total: count() }).from(propertyBlackouts).where(where),
-  ]);
+  const data = await db.select()
+    .from(propertyBlackouts)
+    .where(where)
+    .limit(limit)
+    .offset((page - 1) * limit)
+    // `id` breaks a tie on `startDate`. Ordering by a non-unique column
+    // alone leaves offset pagination no stable order, so a row can
+    // appear on two pages or on neither.
+    .orderBy(asc(propertyBlackouts.startDate), asc(propertyBlackouts.id));
+
+  const [{ total }] = await db.select({ total: count() }).from(propertyBlackouts).where(where);
 
   return c.json({
     data,
@@ -498,7 +524,8 @@ export const listBlackouts: AppRouteHandler<ListBlackoutsRoute> = async (c) => {
   }, HttpStatusCodes.OK);
 };
 
-export const removeBlackout: AppRouteHandler<RemoveBlackoutRoute> = async (c) => {
+export const removeBlackout: TenantRouteHandler<RemoveBlackoutRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
 
   // Nothing references a blackout, so this needs neither a lock nor a

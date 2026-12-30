@@ -4,8 +4,9 @@ import { jsonContent, jsonContentRequired } from "stoker/openapi/helpers";
 import { createErrorSchema, IdUUIDParamsSchema } from "stoker/openapi/schemas";
 
 import { conflictSchema, forbiddenSchema, notFoundSchema, tooManyRequestsSchema, unauthorizedSchema } from "@/lib/constants";
-import { requireAuth, requireRole } from "@/middlewares/auth";
+import { requireAuth, requireMembershipRole } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { withTenant } from "@/middlewares/tenant";
 
 import {
   availabilityQuerySchema,
@@ -36,7 +37,7 @@ export const availability = createRoute({
     params: IdUUIDParamsSchema,
     query: availabilityQuerySchema,
   },
-  middleware: [rateLimits.read()],
+  middleware: [rateLimits.read(), withTenant],
   responses: {
     [HttpStatusCodes.TOO_MANY_REQUESTS]: jsonContent(
       tooManyRequestsSchema,
@@ -59,7 +60,7 @@ export const create = createRoute({
   description:
     "The total is computed server-side from the property's current rate and "
     + "snapshotted onto the booking. Returns 409 if the dates are taken.",
-  middleware: [requireAuth, rateLimits.write()],
+  middleware: [requireAuth, rateLimits.write(), withTenant],
   request: {
     body: jsonContentRequired(createBookingSchema, "The booking to create"),
   },
@@ -71,7 +72,10 @@ export const create = createRoute({
     [HttpStatusCodes.CREATED]: jsonContent(selectBookingSchema, "The created booking"),
     [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
     [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "Property not found"),
-    [HttpStatusCodes.CONFLICT]: jsonContent(conflictSchema, "Those dates are taken"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(
+      conflictSchema,
+      "Those dates are taken, or this host cannot be paid online yet",
+    ),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(createBookingSchema),
       "The validation error(s)",
@@ -85,7 +89,7 @@ export const list = createRoute({
   tags,
   summary: "List bookings",
   description: "A guest sees only their own bookings; an admin sees all of them.",
-  middleware: [requireAuth, rateLimits.read()],
+  middleware: [requireAuth, rateLimits.read(), withTenant],
   request: {
     query: listBookingsQuerySchema,
   },
@@ -114,7 +118,7 @@ export const getOne = createRoute({
     + "a fine answer to a race and a poor one to a question: without this a "
     + "page could only find out whether to offer the form by submitting one. "
     + "`GET /bookings` carries `hasReview` for the same reason.",
-  middleware: [requireAuth, rateLimits.read()],
+  middleware: [requireAuth, rateLimits.read(), withTenant],
   request: {
     params: IdUUIDParamsSchema,
   },
@@ -146,7 +150,7 @@ export const cancel = createRoute({
     + "Cancelling a paid booking requires a reason, and does NOT move money: "
     + "the payment then shows on GET /admin/payments/attention as money held "
     + "against a cancelled booking, and the refund is recorded by hand.",
-  middleware: [requireAuth, rateLimits.write()],
+  middleware: [requireAuth, rateLimits.write(), withTenant],
   request: {
     params: IdUUIDParamsSchema,
     body: jsonContent(cancelBookingSchema, "Why, if it was paid for"),
@@ -181,7 +185,7 @@ export const createBlackout = createRoute({
     + "without creating a fake booking. Returns 409 if the range overlaps "
     + "either an existing blackout or a booking that already holds the dates "
     + "— a sold stay can never be silently marked host-blocked.",
-  middleware: [requireAuth, requireRole("admin"), rateLimits.write()],
+  middleware: [requireAuth, rateLimits.write(), withTenant, requireMembershipRole("admin")],
   request: {
     body: jsonContentRequired(createBlackoutSchema, "The blackout to create"),
   },
@@ -219,7 +223,7 @@ export const listBlackouts = createRoute({
     + "carry the host's reason. This is what a calendar needs to offer "
     + "removal — and the reason is host-internal, which is why it is not on "
     + "the public endpoint.",
-  middleware: [requireAuth, requireRole("admin"), rateLimits.read()],
+  middleware: [requireAuth, rateLimits.read(), withTenant, requireMembershipRole("admin")],
   request: {
     query: listBlackoutsQuerySchema,
   },
@@ -247,7 +251,7 @@ export const removeBlackout = createRoute({
     "Admin only. The nights become bookable immediately — nothing else holds "
     + "them, and no booking references a blackout. Without this, blocking "
     + "dates is a one-way door.",
-  middleware: [requireAuth, requireRole("admin"), rateLimits.write()],
+  middleware: [requireAuth, rateLimits.write(), withTenant, requireMembershipRole("admin")],
   request: {
     params: IdUUIDParamsSchema,
   },

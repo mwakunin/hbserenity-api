@@ -1,10 +1,10 @@
 import { Buffer } from "node:buffer";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac } from "node:crypto";
 
 import env from "@/env";
 
 /**
- * ImageKit, used for property photos.
+ * ImageKit, used for property photos and hosts' logos.
  *
  * Files are uploaded **by the client, straight to ImageKit** — this API only
  * signs the request and records the result. Proxying the bytes would mean
@@ -12,12 +12,17 @@ import env from "@/env";
  * endpoints are small and transactional, for no benefit: ImageKit is the one
  * storing the file either way.
  *
- * That means the upload signature is a credential. It is admin-only, expires
- * quickly, and is single-use by token — see `uploadAuth`.
+ * That means the upload token is a credential. It is admin-only, expires
+ * quickly, and is good for one folder only — see `uploadAuth`.
+ *
+ * Every host's photos live in this one account, so ImageKit itself does not
+ * keep them apart. Each host has a folder (`hostFolder`), and both ends of an
+ * upload are held to it.
  */
 
 const UPLOAD_AUTH_TTL_SECONDS = 5 * 60;
 const API_BASE = "https://api.imagekit.io/v1";
+const UPLOAD_URL = "https://upload.imagekit.io/api/v2/files/upload";
 
 /** All three are required together, so one check covers the feature. */
 export const imagekitEnabled = Boolean(
@@ -38,39 +43,92 @@ function privateKey(): string {
   return env.IMAGEKIT_PRIVATE_KEY;
 }
 
-export interface UploadAuth {
-  token: string;
-  expire: number;
-  signature: string;
-  publicKey: string;
-  urlEndpoint: string;
+/** Where one host's photos are kept, as ImageKit reports it in `filePath`. */
+export function hostFolder(hostId: string): string {
+  return `/hosts/${hostId}`;
+}
+
+/** Whether a file ImageKit described is one of this host's own uploads. */
+export function isInHostFolder(file: RemoteFile, hostId: string): boolean {
+  return file.filePath.startsWith(`${hostFolder(hostId)}/`);
+}
+
+/** Where a host's logo goes. Never a listing's: those folders are uuids. */
+export const LOGO_FOLDER = "site";
+
+/** Whether a file was uploaded as this host's logo, and not as a photo of a home. */
+export function isInLogoFolder(file: RemoteFile, hostId: string): boolean {
+  return file.filePath.startsWith(`${hostFolder(hostId)}/${LOGO_FOLDER}/`);
 }
 
 /**
- * Credentials for one client-side upload.
+ * The characters ImageKit keeps in a file name. It would replace the rest with
+ * `_` itself; doing it here means the name that was signed is the name used.
+ */
+function safeFileName(name: string): string {
+  return name.replace(/[^\w.-]/g, "_").replace(/^\.+/, "") || "photo";
+}
+
+export interface UploadAuth {
+  uploadUrl: string;
+  /** Sent with the file exactly as given: ImageKit refuses any difference. */
+  fields: {
+    fileName: string;
+    folder: string;
+    useUniqueFileName: string;
+    overwriteFile: string;
+    token: string;
+  };
+  expire: number;
+}
+
+function base64url(value: object): string {
+  return Buffer.from(JSON.stringify(value)).toString("base64url");
+}
+
+/**
+ * Credentials for one client-side upload, into one folder of one host: a
+ * listing's, named by its id, or `LOGO_FOLDER`.
  *
- * The signature is `HMAC-SHA1(privateKey, token + expire)`, which is what
- * ImageKit verifies. `expire` is deliberately short: the signature authorises
- * an upload into your account, so a leaked one should stop working in minutes
+ * This is ImageKit's **V2** upload, whose token is a JWT over every parameter
+ * of the upload. The V1 signature covers only a random token and an expiry, so
+ * whoever holds one picks the folder and the name — and with every host in the
+ * same account, one host's admin could have replaced another host's photo by
+ * uploading over its path. Here the folder, the unique name and the refusal to
+ * overwrite are all part of what is signed.
+ *
+ * `exp` is deliberately short: a leaked token should stop working in minutes
  * rather than the hour ImageKit permits.
  */
-export function uploadAuth(): UploadAuth {
-  if (!env.IMAGEKIT_PUBLIC_KEY || !env.IMAGEKIT_URL_ENDPOINT)
+export function uploadAuth(upload: {
+  hostId: string;
+  folder: string;
+  fileName: string;
+}): UploadAuth {
+  if (!env.IMAGEKIT_PUBLIC_KEY)
     throw new ImageKitError("ImageKit is not configured");
 
-  const token = randomUUID();
-  const expire = Math.floor(Date.now() / 1000) + UPLOAD_AUTH_TTL_SECONDS;
+  const parameters = {
+    fileName: safeFileName(upload.fileName),
+    folder: `${hostFolder(upload.hostId)}/${upload.folder}`,
+    // Strings, not booleans: the token has to match the form fields.
+    useUniqueFileName: "true",
+    overwriteFile: "false",
+  };
 
-  const signature = createHmac("sha1", privateKey())
-    .update(token + expire)
-    .digest("hex");
+  const iat = Math.floor(Date.now() / 1000);
+  const exp = iat + UPLOAD_AUTH_TTL_SECONDS;
+
+  const header = base64url({ alg: "HS256", typ: "JWT", kid: env.IMAGEKIT_PUBLIC_KEY });
+  const payload = base64url({ ...parameters, iat, exp });
+  const signature = createHmac("sha256", privateKey())
+    .update(`${header}.${payload}`)
+    .digest("base64url");
 
   return {
-    token,
-    expire,
-    signature,
-    publicKey: env.IMAGEKIT_PUBLIC_KEY,
-    urlEndpoint: env.IMAGEKIT_URL_ENDPOINT,
+    uploadUrl: UPLOAD_URL,
+    fields: { ...parameters, token: `${header}.${payload}.${signature}` },
+    expire: exp,
   };
 }
 

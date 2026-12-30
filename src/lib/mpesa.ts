@@ -81,19 +81,26 @@ export function verdictFor(resultCode: number): TransactionVerdict {
   return TERMINAL_FAILURE_CODES.has(resultCode) ? "dead" : "indeterminate";
 }
 
-function requireConfig() {
-  const {
-    MPESA_CONSUMER_KEY: consumerKey,
-    MPESA_CONSUMER_SECRET: consumerSecret,
-    MPESA_SHORTCODE: shortcode,
-    MPESA_PASSKEY: passkey,
-    MPESA_CALLBACK_URL: callbackUrl,
-  } = env;
+/** The keys Safaricom issues for one paybill or till. */
+export interface MpesaCredentials {
+  consumerKey: string;
+  consumerSecret: string;
+  passkey: string;
+}
 
-  if (!consumerKey || !consumerSecret || !shortcode || !passkey || !callbackUrl)
-    throw new MpesaError("M-Pesa is not configured");
-
-  return { consumerKey, consumerSecret, shortcode, passkey, callbackUrl };
+/**
+ * One host's M-Pesa: whose number is paid, and where results are sent.
+ *
+ * Passed to every call instead of read from the environment, so there is no
+ * account for a missing one to fall back to. Guests pay each host directly.
+ * See lib/mpesa-account.ts.
+ */
+export interface MpesaAccount extends MpesaCredentials {
+  /** The number the keys belong to: a paybill, or the store a till is part of. */
+  shortcode: string;
+  /** The Buy Goods till that is paid, or null when it is the paybill itself. */
+  till: string | null;
+  callbackUrl: string;
 }
 
 /**
@@ -129,19 +136,25 @@ export function stkPassword(
 
 // Tokens last an hour; Daraja rate-limits the token endpoint, so reuse one
 // until shortly before it expires rather than fetching per request.
-let cachedToken: { value: string; expiresAt: number } | null = null;
+//
+// Kept per set of keys, never as one shared value: a token acts for the paybill
+// it was issued to, so reusing another host's would charge through theirs.
+const cachedTokens = new Map<string, { value: string; expiresAt: number }>();
 
 /** Exposed for tests — token caching would otherwise leak between cases. */
 export function resetTokenCache() {
-  cachedToken = null;
+  cachedTokens.clear();
 }
 
-export async function getAccessToken(): Promise<string> {
-  if (cachedToken && Date.now() < cachedToken.expiresAt)
-    return cachedToken.value;
+export async function getAccessToken(
+  { consumerKey, consumerSecret }: Pick<MpesaCredentials, "consumerKey" | "consumerSecret">,
+): Promise<string> {
+  const cacheKey = `${consumerKey}:${consumerSecret}`;
+  const cached = cachedTokens.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt)
+    return cached.value;
 
-  const { consumerKey, consumerSecret } = requireConfig();
-  const basic = Buffer.from(`${consumerKey}:${consumerSecret}`).toString("base64");
+  const basic = Buffer.from(cacheKey).toString("base64");
 
   const res = await fetch(
     `${baseUrl()}/oauth/v1/generate?grant_type=client_credentials`,
@@ -164,13 +177,13 @@ export async function getAccessToken(): Promise<string> {
     throw new MpesaError("Daraja token response had no access_token", res.status, body);
 
   const ttlSeconds = Number(body.expires_in ?? 3599);
-  cachedToken = {
+  cachedTokens.set(cacheKey, {
     value: body.access_token,
     // 60s of headroom so a token can't expire mid-flight.
     expiresAt: Date.now() + Math.max(ttlSeconds - 60, 0) * 1000,
-  };
+  });
 
-  return cachedToken.value;
+  return body.access_token;
 }
 
 export interface StkPushResult {
@@ -184,7 +197,7 @@ export interface StkPushResult {
  * the request — the actual payment outcome arrives later on the callback, or
  * can be polled with queryStkStatus.
  */
-export async function stkPush(input: {
+export async function stkPush(account: MpesaAccount, input: {
   /** E.164, e.g. +254712345678. Daraja wants it without the plus. */
   phoneNumber: string;
   amountCents: number;
@@ -192,9 +205,9 @@ export async function stkPush(input: {
   accountReference: string;
   description: string;
 }): Promise<StkPushResult> {
-  const { shortcode, passkey, callbackUrl } = requireConfig();
+  const { shortcode, till, passkey, callbackUrl } = account;
   const timestamp = darajaTimestamp();
-  const token = await getAccessToken();
+  const token = await getAccessToken(account);
 
   if (input.amountCents % 100 !== 0) {
     throw new MpesaError(
@@ -213,10 +226,11 @@ export async function stkPush(input: {
       BusinessShortCode: shortcode,
       Password: stkPassword(shortcode, passkey, timestamp),
       Timestamp: timestamp,
-      TransactionType: "CustomerPayBillOnline",
+      // A till is paid under its own number, but signed for by its store.
+      TransactionType: till ? "CustomerBuyGoodsOnline" : "CustomerPayBillOnline",
       Amount: input.amountCents / 100,
       PartyA: input.phoneNumber.replace(/^\+/, ""),
-      PartyB: shortcode,
+      PartyB: till ?? shortcode,
       PhoneNumber: input.phoneNumber.replace(/^\+/, ""),
       CallBackURL: callbackUrl,
       AccountReference: input.accountReference.slice(0, 12),
@@ -270,10 +284,13 @@ export interface StkStatus {
  * and the checkout id is known to the client, so a callback alone must never
  * be enough to confirm a booking.
  */
-export async function queryStkStatus(checkoutRequestId: string): Promise<StkStatus> {
-  const { shortcode, passkey } = requireConfig();
+export async function queryStkStatus(
+  account: MpesaAccount,
+  checkoutRequestId: string,
+): Promise<StkStatus> {
+  const { shortcode, passkey } = account;
   const timestamp = darajaTimestamp();
-  const token = await getAccessToken();
+  const token = await getAccessToken(account);
 
   const res = await fetch(`${baseUrl()}/mpesa/stkpushquery/v1/query`, {
     method: "POST",
@@ -305,6 +322,9 @@ export async function queryStkStatus(checkoutRequestId: string): Promise<StkStat
     resultDesc: String(body.ResultDesc ?? ""),
   };
 }
+
+/** The only answer a callback gets. Safaricom sends it again after any other. */
+export const MPESA_ACK = { ResultCode: 0, ResultDesc: "Accepted" } as const;
 
 /** One entry of the callback's CallbackMetadata.Item array. */
 interface CallbackItem {

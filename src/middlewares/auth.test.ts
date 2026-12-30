@@ -24,10 +24,10 @@ const whoAmI = createRoute({
   },
 });
 
-const adminOnly = createRoute({
-  path: "/admin-only",
+const operatorOnly = createRoute({
+  path: "/operator-only",
   method: "get",
-  middleware: [requireAuth, requireRole("admin")] as const,
+  middleware: [requireAuth, requireRole("superadmin")] as const,
   responses: {
     [HttpStatusCodes.OK]: jsonContent(z.object({ ok: z.boolean() }), "Allowed"),
     [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
@@ -37,7 +37,7 @@ const adminOnly = createRoute({
 
 const router = createRouter()
   .openapi(whoAmI, c => c.json({ role: c.var.user!.role }, HttpStatusCodes.OK))
-  .openapi(adminOnly, c => c.json({ ok: true }, HttpStatusCodes.OK));
+  .openapi(operatorOnly, c => c.json({ ok: true }, HttpStatusCodes.OK));
 
 const app = createTestApp(router);
 
@@ -63,31 +63,38 @@ describe("auth middleware", () => {
 
     const res = await app.request("/whoami", { headers: guest.headers });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ role: "guest" });
+    expect(await res.json()).toEqual({ role: "user" });
   });
 
-  it("defaults a newly signed-up user to the guest role", async () => {
+  it("defaults a newly signed-up user to no special role", async () => {
     const guest = await signIn(nextPhone());
     const res = await app.request("/whoami", { headers: guest.headers });
-    expect((await res.json()).role).toBe("guest");
+    expect((await res.json()).role).toBe("user");
   });
 
-  it("rejects a guest from an admin-only route with 403, not 401", async () => {
+  it("rejects a guest from an operator-only route with 403, not 401", async () => {
     const guest = await signIn(nextPhone());
 
-    const res = await app.request("/admin-only", { headers: guest.headers });
+    const res = await app.request("/operator-only", { headers: guest.headers });
     expect(res.status).toBe(403);
   });
 
-  it("allows an admin through an admin-only route", async () => {
-    const admin = await signIn(nextPhone(), "admin");
+  it("allows an operator through an operator-only route", async () => {
+    const operator = await signIn(nextPhone(), "superadmin");
 
-    const res = await app.request("/admin-only", { headers: admin.headers });
+    const res = await app.request("/operator-only", { headers: operator.headers });
     expect(res.status).toBe(200);
   });
 
+  it("does not mistake somebody who runs a host for the operator", async () => {
+    const admin = await signIn(nextPhone(), "admin");
+
+    const res = await app.request("/operator-only", { headers: admin.headers });
+    expect(res.status).toBe(403);
+  });
+
   it("returns 401 (not 403) on a role-gated route when unauthenticated", async () => {
-    const res = await app.request("/admin-only");
+    const res = await app.request("/operator-only");
     expect(res.status).toBe(401);
   });
 });
@@ -102,7 +109,7 @@ describe("sign-in methods available while SMS is deferred", () => {
 
     const res = await app.request("/whoami", { headers: guest.headers });
     expect(res.status).toBe(200);
-    expect((await res.json()).role).toBe("guest");
+    expect((await res.json()).role).toBe("user");
   });
 
   it("rejects a weak password", async () => {
@@ -151,13 +158,13 @@ describe("sign-in methods available while SMS is deferred", () => {
         email,
         password: "correct-horse-battery",
         name: "Sneaky",
-        role: "admin",
+        role: "superadmin",
       }),
     });
     expect(res.ok).toBe(true);
 
     const [row] = await db.select().from(user).where(eq(user.email, email));
-    expect(row.role).toBe("guest");
+    expect(row.role).toBe("user");
   });
 
   it("keeps phone OTP working, so it can be switched on without code changes", async () => {

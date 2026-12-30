@@ -3,11 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db from "@/db";
 import { bookings, payments } from "@/db/schema";
 import { resetTokenCache } from "@/lib/mpesa";
-import { dayFromNow, makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -43,7 +42,7 @@ describe("admin payment reconciliation", () => {
 
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
 
     const res = await app.request("/bookings", {
       method: "POST",
@@ -63,6 +62,7 @@ describe("admin payment reconciliation", () => {
   /** A pending attempt as the payment flow would leave one. */
   async function pendingAttempt(overrides: Partial<typeof payments.$inferInsert> = {}) {
     const [row] = await db.insert(payments).values({
+      hostId: testHost.id,
       bookingId,
       phoneNumber: guest.phoneNumber,
       amountCents: 2_700_000,

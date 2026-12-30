@@ -4,16 +4,113 @@ Guidance for Claude Code when working in this repository.
 
 ## Project overview
 
-A short-term rental management platform for Kenya (Airbnb-style). **Single
-host** — you own and manage the properties; guests browse publicly and must
-sign in and book, then pay by M-Pesa STK push. A booking is
+**Brixa Home Management**: a short-term rental management platform for Kenya
+(Airbnb-style), for **many hosts on one server**. Each host manages their own
+properties at their own subdomain; guests browse publicly and must
+sign in and book, then pay the host's paybill by M-Pesa STK push. A booking is
 created in `pending_payment` and becomes `confirmed` only once Safaricom
 confirms the payment — see the callback rules below, which matter.
 
 This repo currently contains **only the API** — Hono + `@hono/zod-openapi`,
 Drizzle ORM, Postgres (local Docker for dev/test, Neon for staging/prod). It is
-a single package, not a workspace. A Next.js frontend is planned but not
-present; when it arrives, move the API to `apps/api` and add `apps/web`.
+a single package, not a workspace. The Next.js frontend is a separate
+repository, checked out beside this one as `web`.
+
+The tenancy design is the one in `school-saas`, which was forked from the same
+base. When something here is unclear, the same problem has usually been solved
+there.
+
+## Hosts — read this before touching a query
+
+Every host-facing request is for exactly one host, found from its address
+(`serenity.<ROOT_DOMAIN>`). What keeps hosts apart is **Postgres row-level
+security**, not a `WHERE host_id = …` somebody has to remember.
+
+**Three connections, three roles** (`db/roles.sql`, `src/db/index.ts`):
+
+| Export   | Role           | Sees                                                      |
+| -------- | -------------- | --------------------------------------------------------- |
+| `db`     | the owner      | everything; for migrations and the operator only          |
+| `appDb`  | `rentals_app`  | one host's rows, inside a transaction that named the host |
+| `authDb` | `rentals_auth` | Better Auth's four tables and nothing of any host's       |
+
+The address is the `Host` header, or `X-Site-Host` when there is one: the web
+app fetches on the server from an internal address, and Node's `fetch` silently
+drops a `Host` it is given. Either only picks which site is asked; neither gives
+anybody a right.
+
+A superuser ignores policies outright, so the app must never connect as the
+owner. `env.ts` refuses to boot if two connections share a role.
+
+**Rules:**
+
+1. **Never import `db` in a handler.** Use `c.var.db` or `c.var.asHost`.
+   `db-access.test.ts` lists the few files allowed, each with its reason.
+2. **Every route that acts for a host carries one of two middlewares**, after
+   the rate limit and before `requireMembershipRole`:
+   - `withTenant`: one transaction for the whole request, as `c.var.db`. An
+     answer of 400 or above **rolls everything back**. Email and anything else
+     that cannot be undone goes in `c.var.afterCommit(asHost => …)`.
+   - `withHost`: `c.var.asHost(tx => …)`, a transaction per step. For flows
+     that call Safaricom or ImageKit between writes, so no transaction is held
+     open while somebody else's server answers.
+3. **They belong on the route, never on the router.** Routers mount at `/`, so
+   router middleware runs for every router after it, and each run would take
+   another pooled connection.
+4. **Queries inside a transaction are awaited one at a time**, not with
+   `Promise.all`: one connection runs one query at a time.
+5. **A new host-owned table needs all of:** `host_id`, a `UNIQUE (host_id, id)`,
+   composite foreign keys `(host_id, parent_id)`, an entry in `TENANT_TABLES`,
+   and a migration with the policy (`ENABLE`, `FORCE`, `USING`, `WITH CHECK`)
+   and an explicit `GRANT`. Foreign keys are checked past the policies, which is
+   why the plain ones are not enough. `rls.test.ts` fails on each omission.
+6. **Grant `DELETE` only where deleting is an ordinary edit.** Bookings,
+   payments, refunds and reviews are records.
+
+**Two kinds of authority, never mixed.** `memberships` says who runs which host
+(`requireMembershipRole("admin")`, `isHostAdmin(c)`); `user.role` is only
+`user` or `superadmin`, the operator. An operator has no way into a host's
+bookings unless that host's admins add them. Guests need no membership, and one
+account works at every host.
+
+**M-Pesa is per host.** The number, keys and callback token are on the host's row;
+the keys are encrypted (`lib/crypto.ts`) and no endpoint returns them. With a
+till, `mpesa_till` is what the guest pays and `mpesa_shortcode` is the number of
+its store, which signs every request and answers every query; a paybill is both,
+and has no till. Safaricom
+calls `/mpesa/callback/{token}`, and the token is what says whose payment it is,
+since a callback arrives at no host's address. A host without keys can
+show homes, but `POST /bookings` answers 409 there: a booking nobody can pay for
+would only hold the nights until it expired.
+
+**A host's address can change, and a former one is never given to anybody
+else.** Guests have links to it, and whoever got it next would be handed those
+guests. A trigger on `hosts.subdomain` writes every address to `host_addresses`
+and refuses one that is or was another host's, so no code path can forget. A
+request to a former address answers 410 with the present `subdomain`, and the web
+app redirects. Only `lib/host-sites.ts` writes `subdomain`, on the owner's
+connection: `rentals_app` may not. Anybody can open a site under a name they
+choose, so names a guest would take for us or for Safaricom are in
+`RESERVED_SUBDOMAINS`.
+
+**What a host pays us** (`lib/billing.ts` for the rules, `lib/subscriptions.ts` for
+the money):
+
+- Charging is off until `HOST_MONTHLY_PRICE_KES` is set. `hosts.paid_until` is the
+  last day paid for or of the trial, and **null means not charged**.
+- `planState` is worked out on every read, never stored, so nothing has to run at
+  midnight.
+- A host who has not paid stops taking **new bookings**, some days after the last
+  paid one, and loses nothing else. `takesBookings()` is the one answer for the site
+  and for `POST /bookings`. Don't gate paying, cancelling or the console on it:
+  guests who have booked owe us nothing.
+- `subscription_payments` follows the rules for guests' payments below: a row
+  per attempt, one pending at a time, a callback believed only after asking
+  Safaricom, and a late result still counts. Results come to
+  `/mpesa/callback/plan/{token}`, one token per payment. It is a separate table
+  because this money is ours and a host may read it but never write it.
+- The reconciliation task settles lost results and sends the reminders. Each is
+  claimed in `billing_notice` before it is sent, so it goes out once.
 
 ## Tech stack & key libraries
 
@@ -54,8 +151,8 @@ pnpm db:studio        # drizzle-kit studio — inspect DB
 ```
 
 `pnpm test` does not need `NODE_ENV` set by hand — `env.ts` resolves
-`DATABASE_URL` to `TEST_DATABASE_URL` whenever `NODE_ENV=test`, and refuses to
-start if `TEST_DATABASE_URL` is missing. That guard exists so a stray test run
+`DATABASE_URL` to `TEST_DATABASE_URL` whenever `NODE_ENV=test` (and likewise for
+the other two connections), and refuses to start if one is missing. That guard exists so a stray test run
 can never truncate the development database.
 
 docker-compose.yml / dev.sh live at the repo root and stand up local Postgres
@@ -288,7 +385,7 @@ Non-default dev ports are deliberate: another project on this machine binds
   and the endpoints that matter have structural guards anyway — one pending
   payment per booking, the booking overlap constraint.
 
-  Two endpoints are deliberately **not** limited: `POST /mpesa/callback`,
+  Two endpoints are deliberately **not** limited: `POST /mpesa/callback/{token}`,
   because Safaricom retries and a dropped callback loses track of real money;
   and `GET /health`, because monitoring hits it constantly and throttling it
   would fake an outage.
@@ -404,6 +501,16 @@ Non-default dev ports are deliberate: another project on this machine binds
   endpoint is small and transactional, for no gain — ImageKit stores the file
   either way.
 
+  **Every host's photos are in the one ImageKit account**, so keeping them
+  apart is this API's job. Each host has a folder, `/hosts/<host id>`, and both
+  ends are held to it. `uploadAuth()` uses ImageKit's V2 upload, whose token is
+  a JWT over every parameter, so the folder and the refusal to overwrite are
+  part of what is signed. Do not go back to V1: its signature covers only a
+  random token and an expiry, so the browser picks the path, and one host's
+  admin could replace another host's photo by uploading over it. `attach` then
+  refuses a file whose `filePath` is outside the folder, because removing a
+  photo deletes its file.
+
   The client reports where the file landed, so `isOwnCdnUrl()` rejects
   anything not on the configured endpoint. Unchecked, a listing could be
   pointed at any host on the internet, including one that serves something
@@ -477,10 +584,12 @@ Non-default dev ports are deliberate: another project on this machine binds
   existence in one statement, so a second removal reports 404 rather than a
   second success.
 
-- **Amenities are a shared vocabulary, and a listing's set is replaced rather
-  than edited.** `GET /amenities` is the catalogue every listing picks from —
+- **Amenities are a vocabulary each host has their own copy of, and a listing's
+  set is replaced rather than edited.** A new host starts with the list in
+  `lib/amenities.ts`; what they add shows on nobody else's form.
+  `GET /amenities` is the catalogue every listing of theirs picks from —
   public, because it populates a picker and tells a guest nothing they cannot
-  already see. `POST /amenities` is admin-only, and `amenities.name` is UNIQUE
+  already see. `POST /amenities` is admin-only, and the name is UNIQUE per host
   so two entries meaning the same thing cannot both be pickable. The name is
   trimmed before it reaches that constraint, or a trailing space produces
   exactly the duplicate the constraint exists to stop.
@@ -507,9 +616,9 @@ Non-default dev ports are deliberate: another project on this machine binds
 
   An id that is not in the catalogue is a 422 **naming it**, from a check
   inside the transaction; the foreign key is still the backstop, since the
-  check is two statements away from the insert. Migration 0015 seeds the
-  catalogue, `ON CONFLICT DO NOTHING` so it is a no-op against a database that
-  already has those names. There is deliberately no delete: removing an
+  check is two statements away from the insert. Each host has a catalogue of
+  its own, and a new one starts from `STARTING_AMENITIES` in
+  `src/lib/amenities.ts`. There is deliberately no delete: removing an
   amenity would silently strip it from every listing that had it.
 
 - **A paid booking can be cancelled, and cancelling never moves money.**
@@ -588,8 +697,7 @@ Non-default dev ports are deliberate: another project on this machine binds
   lock on both sides — one side alone is not enough.
 
   Cost: concurrent bookings for the same property queue behind each other.
-  Different properties are unaffected. Fine for a single-host business, and
-  worth it for the correctness.
+  Different properties are unaffected, so it is worth it for the correctness.
 
 - **Read-then-write races: map the constraint, don't just pre-check.** A
   count-then-delete or check-then-insert pair is two statements, so the row
@@ -732,6 +840,11 @@ Non-default dev ports are deliberate: another project on this machine binds
   occupies the address, so a determined attacker can block registration of an
   email they don't own. They gain nothing from it.
 
+  **A forgotten password** is Better Auth's own flow, with the link pointed at
+  `/reset-password` on the site it was asked from (`linkAtCallersAddress`: only
+  ever an address of ours). Setting a new one signs out every session. It needs
+  email to be configured, except in development, where the link is logged.
+
   An email-only guest has no phone number, so `POST /bookings/{id}/pay` needs
   one in the body; it already 422s clearly when neither is available.
 
@@ -740,8 +853,9 @@ Non-default dev ports are deliberate: another project on this machine binds
   `npx @better-auth/cli@latest generate --config src/lib/auth.ts --output
 src/db/auth-schema.ts --yes`, phoneNumber plugin enabled — phone+OTP is
   the primary login method, not email/password). There is no separate
-  app-level `users` table. `user.role` (`"guest" | "host" | "admin"`) is a
-  Better Auth `additionalField`.
+  app-level `users` table. `user.role` (`"user" | "superadmin"`) is a
+  Better Auth `additionalField`, and says nothing about any host: that is
+  `memberships`.
 - **Five deviations from raw CLI output must be reapplied after regenerating**
   (both documented in the file's own header):
   1. `user.role` gets `.notNull()` — the CLI emits it nullable, which would
@@ -755,7 +869,7 @@ src/db/auth-schema.ts --yes`, phoneNumber plugin enabled — phone+OTP is
   fills it with a `<phone>@phone.rentals.local` placeholder via
   `signUpOnVerification.getTempEmail`.
 - **`user.id` is `text`, not `uuid`** — every domain FK that points at a user
-  (`properties.hostId`, `bookings.guestId`, `reviews.guestId`) must be
+  (`memberships.userId`, `bookings.guestId`, `reviews.guestId`) must be
   `text` to match. This bit us once already — don't reintroduce `uuid` on a
   user-referencing column.
 - All relations for `user` — including the auth-side `sessions` and
@@ -773,18 +887,29 @@ test, required when `NODE_ENV=production`** — so the API boots locally without
 credentials for features that aren't built yet.
 
 ```dotenv
-DATABASE_URL=                # local Docker Postgres (dev); Neon connection string in staging/prod
-TEST_DATABASE_URL=           # local Docker Postgres (test, :5433); required when NODE_ENV=test
+DATABASE_URL=                # the owner role: migrations, operator
+APP_DATABASE_URL=            # rentals_app: every host's request, under row-level security
+AUTH_DATABASE_URL=           # rentals_auth: Better Auth only
+TEST_DATABASE_URL=           # the same three on the test database (:5433);
+TEST_APP_DATABASE_URL=       #   required when NODE_ENV=test
+TEST_AUTH_DATABASE_URL=
 REDIS_URL=                   # local Docker Redis in dev
 
 BETTER_AUTH_SECRET=          # min 32 chars; node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
 BETTER_AUTH_URL=
+ROOT_DOMAIN=                 # hosts live on its subdomains; "localhost" in dev
 
-MPESA_CONSUMER_KEY=
-MPESA_CONSUMER_SECRET=
-MPESA_SHORTCODE=
-MPESA_PASSKEY=
-MPESA_CALLBACK_URL=          # must be a publicly reachable HTTPS URL
+CREDENTIALS_ENCRYPTION_KEY=  # encrypts each host's Daraja keys; losing it loses them
+MPESA_CALLBACK_BASE_URL=     # must be a publicly reachable HTTPS address, no path
+
+HOST_MONTHLY_PRICE_KES=      # what a host pays us; blank = nobody is charged
+HOST_TRIAL_DAYS=30
+HOST_GRACE_DAYS=7            # days after the last paid one that bookings still open
+PLATFORM_MPESA_SHORTCODE=    # OUR paybill for it, with the three keys, all or none
+PLATFORM_MPESA_CONSUMER_KEY=
+PLATFORM_MPESA_CONSUMER_SECRET=
+PLATFORM_MPESA_PASSKEY=
+PLATFORM_MPESA_TILL=         # only if ours is a till
 
 RESEND_API_KEY=
 
@@ -890,6 +1015,14 @@ a sweep against the wrong image looks exactly like a correct one.
 - `fileParallelism` is **off**: every file shares one database.
 - `resetDb()` in `beforeEach` truncates. It discovers tables from
   `pg_tables`, so a new table can't silently start leaking state.
+- `resetDb()` also makes a new `testHost`. The `app` in `test/helpers.ts` sends
+  requests to that host's address unless a test names another with `at(host)`,
+  and `makeProperty()` belongs to it unless given a `hostId`.
+- `signIn(phone, "admin")` makes an admin **of `testHost`**; `"superadmin"` is
+  the operator. For another host, `addMembership(person.id, host.id)`.
+- Anything that touches a host's data gets a case in
+  `src/routes/separation.test.ts`: an admin of one host using the real ids of
+  another's records.
 - `signIn(phone, role)` drives the **real** phone+OTP flow rather than
   forging a session row, so cookie signing can't drift from production. The
   OTP is captured via the `sentOtps` map, which is populated only when
@@ -949,9 +1082,17 @@ Deliberately deferred — don't assume these exist:
 - **A booking idempotency key**, so a double-tapped "Book now" can create two
   bookings for different dates. The same dates are already impossible — the
   overlap constraint sees to that.
-- **`payouts`** — dropped from the schema. With a single host, guest money
-  lands directly in your paybill; there is no platform→host payout leg. It
-  returns only when a second host is onboarded.
+- **`payouts`** — not needed. Guests pay each host's own paybill, so no money
+  passes through the platform.
+- **Google sign-in on hosts' subdomains.** Google returns people to one fixed
+  address, and a session cookie belongs to the address that set it. Email and
+  password work on every subdomain.
+- **An audit log** of what the operator and each host's admins did.
+- **A till tried against the real Safaricom.** The request follows published
+  examples of `CustomerBuyGoodsOnline`, and tests mock the answer. Pay a real till
+  once before relying on it.
+- **Receipts or tax invoices for what hosts pay us.** They get M-Pesa's own message
+  and see the payment in Settings.
 - **The `date_holds` refactor.** Bookings and blackouts are separate tables,
   so booking-vs-blackout overlap needs a row lock rather than a constraint.
   Collapsing them would make it structural. Optional — the lock is correct

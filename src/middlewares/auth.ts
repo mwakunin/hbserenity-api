@@ -2,7 +2,8 @@ import { createMiddleware } from "hono/factory";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppBindings, UserRole } from "@/lib/types";
+import type { MembershipRole } from "@/db/schema";
+import type { AppBindings, AtHostBindings, UserRole } from "@/lib/types";
 
 import { auth } from "@/lib/auth";
 
@@ -34,9 +35,11 @@ export const requireAuth = createMiddleware<AppBindings>(async (c, next) => {
 });
 
 /**
- * Rejects anyone whose role isn't in `allowed`. Assumes `requireAuth` ran
- * first; a missing user is treated as unauthenticated rather than forbidden so
- * the status code stays honest.
+ * Rejects anyone whose PLATFORM role isn't in `allowed`: the operator's routes
+ * and nothing else. For a host's own routes use `requireMembershipRole`.
+ *
+ * Assumes `requireAuth` ran first; a missing user is treated as
+ * unauthenticated rather than forbidden so the status code stays honest.
  */
 export function requireRole(...allowed: UserRole[]) {
   return createMiddleware<AppBindings>(async (c, next) => {
@@ -58,4 +61,36 @@ export function requireRole(...allowed: UserRole[]) {
 
     await next();
   });
+}
+
+/**
+ * Rejects anyone who holds none of `allowed` at the host being addressed.
+ *
+ * Reads the membership loaded for *this* host, so whoever runs one host's
+ * business is an ordinary guest at every other. Needs `withTenant` or
+ * `withHost` before it, and refuses if neither ran.
+ */
+export function requireMembershipRole(...allowed: MembershipRole[]) {
+  return createMiddleware<AtHostBindings>(async (c, next) => {
+    if (!c.var.user) {
+      return c.json(
+        { message: HttpStatusPhrases.UNAUTHORIZED },
+        HttpStatusCodes.UNAUTHORIZED,
+      );
+    }
+
+    if (!c.var.membership?.roles.some(role => allowed.includes(role))) {
+      return c.json(
+        { message: HttpStatusPhrases.FORBIDDEN },
+        HttpStatusCodes.FORBIDDEN,
+      );
+    }
+
+    await next();
+  });
+}
+
+/** Whether the caller runs this host's business, for routes guests use too. */
+export function isHostAdmin(c: { var: Pick<AtHostBindings["Variables"], "membership"> }): boolean {
+  return c.var.membership.roles.includes("admin");
 }

@@ -10,20 +10,25 @@ import {
   tooManyRequestsSchema,
   unauthorizedSchema,
 } from "@/lib/constants";
-import { requireAuth, requireRole } from "@/middlewares/auth";
+import { requireAuth, requireMembershipRole } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { withHost, withTenant } from "@/middlewares/tenant";
 
 import {
   attachImageSchema,
   listImagesResponseSchema,
   patchImageSchema,
   selectImageSchema,
+  uploadAuthRequestSchema,
   uploadAuthResponseSchema,
 } from "./images.schemas";
 
 const tags = ["Images"];
 
-const adminOnly = () => [requireAuth, requireRole("admin"), rateLimits.write()];
+const adminOnly = () => [requireAuth, rateLimits.write(), withTenant, requireMembershipRole("admin")];
+
+/** The same guard for the two routes that call ImageKit before writing. */
+const adminOnlyInSteps = () => [requireAuth, rateLimits.write(), withHost, requireMembershipRole("admin")];
 
 /** ImageKit is configured per environment; without it these cannot work. */
 const notConfigured = jsonContent(
@@ -37,13 +42,15 @@ export const createUploadAuth = createRoute({
   tags,
   summary: "Get credentials for a direct upload",
   description:
-    "Admin only. Returns a short-lived signature the client sends to "
-    + "ImageKit along with the file, so the bytes never pass through this "
-    + "API. Post the resulting url and fileId back to "
-    + "`POST /properties/{id}/images` to attach it to the listing.",
+    "Admin only. Returns a short-lived token the client sends to ImageKit "
+    + "along with the file, so the bytes never pass through this API. The "
+    + "token is good for this listing's folder only. Post the resulting url "
+    + "and fileId back to `POST /properties/{id}/images` to attach it to the "
+    + "listing.",
   middleware: adminOnly(),
   request: {
     params: IdUUIDParamsSchema,
+    body: jsonContentRequired(uploadAuthRequestSchema, "The file to be uploaded"),
   },
   responses: {
     [HttpStatusCodes.TOO_MANY_REQUESTS]: jsonContent(tooManyRequestsSchema, "Rate limit exceeded"),
@@ -52,6 +59,10 @@ export const createUploadAuth = createRoute({
     [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Not an admin"),
     [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "Property not found"),
     [HttpStatusCodes.CONFLICT]: notConfigured,
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(uploadAuthRequestSchema),
+      "The validation error(s)",
+    ),
   },
 });
 
@@ -63,8 +74,9 @@ export const attach = createRoute({
   description:
     "Admin only. The url must point at this account's own ImageKit endpoint "
     + "— an unchecked url would let a listing be pointed anywhere on the "
-    + "internet. Setting isCover moves the cover from whichever photo held it.",
-  middleware: adminOnly(),
+    + "internet — and the file must be one of this host's own uploads. "
+    + "Setting isCover moves the cover from whichever photo held it.",
+  middleware: adminOnlyInSteps(),
   request: {
     params: IdUUIDParamsSchema,
     body: jsonContentRequired(attachImageSchema, "The uploaded file"),
@@ -145,7 +157,7 @@ export const remove = createRoute({
     "Deletes the file from ImageKit first, then the record. If ImageKit "
     + "refuses, the record is kept and this returns 502 — dropping the row "
     + "anyway would strand a file on the CDN that nothing references.",
-  middleware: adminOnly(),
+  middleware: adminOnlyInSteps(),
   request: {
     params: IdUUIDParamsSchema,
   },

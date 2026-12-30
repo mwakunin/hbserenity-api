@@ -2,9 +2,9 @@ import { and, asc, count, desc, eq, gte, lt, sql, sum } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { AppDb } from "@/db";
+import type { HostRouteHandler, TenantRouteHandler } from "@/lib/types";
 
-import db from "@/db";
 import { payments, refunds } from "@/db/schema";
 import { startOfBusinessDay } from "@/lib/dates";
 import {
@@ -23,16 +23,17 @@ import type {
   RecordRefundRoute,
 } from "./admin.routes";
 
-export const reconcile: AppRouteHandler<ReconcileRoute> = async (c) => {
-  const summary = await reconcilePayments(c.var.logger);
+export const reconcile: HostRouteHandler<ReconcileRoute> = async (c) => {
+  const { host, asHost } = c.var;
+  const summary = await reconcilePayments({ host, asHost }, c.var.logger);
 
   // Attempts that never reached a push hold nothing real, so freeing them is
   // safe and unblocks the guest's retries.
-  const releasedUndispatched = await releaseUndispatched();
+  const releasedUndispatched = await asHost(releaseUndispatched);
 
   // Stays that have ended move to `completed`, which is what makes them
   // reviewable. Nothing else advances a booking past `confirmed`.
-  const staysCompleted = await completePastStays();
+  const staysCompleted = await asHost(completePastStays);
 
   return c.json(
     { ...summary, releasedUndispatched, staysCompleted },
@@ -40,11 +41,13 @@ export const reconcile: AppRouteHandler<ReconcileRoute> = async (c) => {
   );
 };
 
-export const recordRefund: AppRouteHandler<RecordRefundRoute> = async (c) => {
+export const recordRefund: TenantRouteHandler<RecordRefundRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const { amountCents, reason, mpesaReference } = c.req.valid("json");
 
-  const outcome = await recordRefundForPayment({
+  const outcome = await recordRefundForPayment(db, {
+    hostId: c.var.host.id,
     paymentId: id,
     amountCents,
     reason,
@@ -78,7 +81,8 @@ export const recordRefund: AppRouteHandler<RecordRefundRoute> = async (c) => {
   }
 };
 
-export const listRefunds: AppRouteHandler<ListRefundsRoute> = async (c) => {
+export const listRefunds: TenantRouteHandler<ListRefundsRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
 
   const [payment] = await db.select({ amountCents: payments.amountCents })
@@ -119,8 +123,9 @@ export const listRefunds: AppRouteHandler<ListRefundsRoute> = async (c) => {
   }, HttpStatusCodes.OK);
 };
 
-export const attention: AppRouteHandler<AttentionRoute> = async (c) => {
-  const data = await paymentsNeedingAttention();
+export const attention: TenantRouteHandler<AttentionRoute> = async (c) => {
+  const { db } = c.var;
+  const data = await paymentsNeedingAttention(db);
   return c.json({ data }, HttpStatusCodes.OK);
 };
 
@@ -137,13 +142,16 @@ export const attention: AppRouteHandler<AttentionRoute> = async (c) => {
  * sides against `refunds` and quietly sums nothing at all. Passing the
  * builder in makes it `"refunds"."payment_id" = "payments"."id"`.
  */
-const refundedForPayment = sql<number>`coalesce(${
-  db.select({ total: sum(refunds.amountCents) })
-    .from(refunds)
-    .where(eq(refunds.paymentId, payments.id))
-}, 0)`.mapWith(Number);
+function refundedForPayment(tx: AppDb) {
+  return sql<number>`coalesce(${
+    tx.select({ total: sum(refunds.amountCents) })
+      .from(refunds)
+      .where(eq(refunds.paymentId, payments.id))
+  }, 0)`.mapWith(Number);
+}
 
-export const listPayments: AppRouteHandler<ListPaymentsRoute> = async (c) => {
+export const listPayments: HostRouteHandler<ListPaymentsRoute> = async (c) => {
+  const { asHost } = c.var;
   const { status, bookingId, from, to, page, limit } = c.req.valid("query");
 
   const filters = [];
@@ -184,7 +192,7 @@ export const listPayments: AppRouteHandler<ListPaymentsRoute> = async (c) => {
    * `Promise.all` would have interleaved them on one wire rather than running
    * them in parallel.
    */
-  const { rows, summary, refunded } = await db.transaction(async (tx) => {
+  const { rows, summary, refunded } = await asHost(async (tx) => {
     // Columns are named, never selected wholesale: `checkoutRequestId` and
     // `merchantRequestId` are what an unauthenticated callback uses to
     // identify an attempt, so they must not leave the server.
@@ -197,7 +205,7 @@ export const listPayments: AppRouteHandler<ListPaymentsRoute> = async (c) => {
       status: payments.status,
       mpesaReceiptNumber: payments.mpesaReceiptNumber,
       resultDesc: payments.resultDesc,
-      refundedCents: refundedForPayment,
+      refundedCents: refundedForPayment(tx),
       createdAt: payments.createdAt,
       updatedAt: payments.updatedAt,
     })

@@ -19,6 +19,9 @@ services:
       - "127.0.0.1:5434:5432"
     volumes:
       - postgres_dev_data:/var/lib/postgresql/data
+      # The unprivileged roles, for a new volume only. dev.sh runs the same
+      # file every time, which is what covers a volume that already existed.
+      - ./db/roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
     healthcheck:
       test: [CMD-SHELL, pg_isready -U rentals -d rentals_dev]
       interval: 5s
@@ -39,6 +42,8 @@ services:
     # No named volume — test DB is disposable and gets wiped/reset between runs.
     tmpfs:
       - /var/lib/postgresql/data
+    volumes:
+      - ./db/roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
     healthcheck:
       test: [CMD-SHELL, pg_isready -U rentals -d rentals_test]
       interval: 5s

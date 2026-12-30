@@ -81,6 +81,12 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+      # The suite connects as the two unprivileged roles, since row-level
+      # security does not apply to a superuser and the isolation tests would
+      # prove nothing. The migrations grant to them, so they come first.
+      - name: Create the runtime roles
+        run: psql -v ON_ERROR_STOP=1 postgresql://rentals:rentals@localhost:5433/rentals_test -f db/roles.sql
+
       # globalSetup migrates the database, so no separate migrate step. The
       # suite provides its own credentials via .env.test.
       - name: Test
@@ -116,6 +122,9 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
 
+      - name: Create the runtime roles
+        run: psql -v ON_ERROR_STOP=1 postgresql://rentals:rentals@localhost:5433/fresh -f db/roles.sql
+
       # Separate from the suite on purpose: globalSetup migrates a database
       # that previous runs already touched, so it would not catch a migration
       # that only fails from nothing. Several fixes in this repo's history
@@ -125,6 +134,8 @@ jobs:
         env:
           NODE_ENV: test
           TEST_DATABASE_URL: postgresql://rentals:rentals@localhost:5433/fresh
+          TEST_APP_DATABASE_URL: postgresql://rentals_app:rentals_app@localhost:5433/fresh
+          TEST_AUTH_DATABASE_URL: postgresql://rentals_auth:rentals_auth@localhost:5433/fresh
 
   docker:
     name: docker image builds
@@ -159,13 +170,15 @@ jobs:
       - name: Container starts and reports unhealthy without a database
         run: |
           docker run -d --name api-smoke -p 9999:9999 \
-            -e DATABASE_URL=postgresql://nobody:nobody@127.0.0.1:1/none \
+            -e DATABASE_URL=postgresql://owner:nobody@127.0.0.1:1/none \
+            -e APP_DATABASE_URL=postgresql://app:nobody@127.0.0.1:1/none \
+            -e AUTH_DATABASE_URL=postgresql://auth:nobody@127.0.0.1:1/none \
+            -e ROOT_DOMAIN=example.test \
             -e REDIS_URL=redis://127.0.0.1:6379 \
             -e BETTER_AUTH_SECRET=ci-only-secret-that-is-long-enough-32 \
             -e BETTER_AUTH_URL=https://example.test \
-            -e MPESA_CONSUMER_KEY=x -e MPESA_CONSUMER_SECRET=x \
-            -e MPESA_SHORTCODE=x -e MPESA_PASSKEY=x \
-            -e MPESA_CALLBACK_URL=https://example.test/cb \
+            -e CREDENTIALS_ENCRYPTION_KEY=MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE= \
+            -e MPESA_CALLBACK_BASE_URL=https://example.test \
             -e RESEND_API_KEY=x -e RESEND_FROM_EMAIL=noreply@example.test \
             -e IMAGEKIT_PUBLIC_KEY=x -e IMAGEKIT_PRIVATE_KEY=x \
             -e IMAGEKIT_URL_ENDPOINT=https://ik.example.test \

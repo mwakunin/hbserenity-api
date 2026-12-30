@@ -1,7 +1,12 @@
 import { and, eq, inArray } from "drizzle-orm";
 
-import db from "@/db";
+import type { AppDb } from "@/db";
+import type { AsHost } from "@/db/tenant-transaction";
+
 import { bookings, payments } from "@/db/schema";
+
+import type { MpesaAccount } from "./mpesa";
+import type { Correspondent } from "./notifications";
 
 import { queryStkStatus, verdictFor } from "./mpesa";
 import { notifyBookingConfirmed, notifyPaymentReceipt } from "./notifications";
@@ -50,8 +55,12 @@ interface Logger {
   error: (o: object, m: string) => void;
 }
 
-/** Anything that can run a statement — the pool, or a transaction on it. */
-type Executor = Pick<typeof db, "update">;
+/** Whose payment is being settled, and how to reach their rows and paybill. */
+export interface SettlementScope {
+  host: Correspondent;
+  asHost: AsHost;
+  account: MpesaAccount;
+}
 
 /**
  * Move a booking to `confirmed` because its payment succeeded.
@@ -67,7 +76,7 @@ type Executor = Pick<typeof db, "update">;
  * be mailed again every sweep.
  */
 export async function confirmPaidBooking(
-  tx: Executor,
+  tx: AppDb,
   bookingId: string,
 ): Promise<boolean> {
   const moved = await tx.update(bookings)
@@ -89,6 +98,7 @@ export async function confirmPaidBooking(
  * cannot both settle the same attempt, and the loser changes nothing.
  */
 export async function settleAttemptFromProvider(
+  { host, asHost, account }: SettlementScope,
   attempt: typeof payments.$inferSelect,
   log: Logger,
 ): Promise<SettleOutcome> {
@@ -100,7 +110,7 @@ export async function settleAttemptFromProvider(
 
   let status;
   try {
-    status = await queryStkStatus(attempt.checkoutRequestId);
+    status = await queryStkStatus(account, attempt.checkoutRequestId);
   }
   catch (err) {
     log.error({ err, paymentId: attempt.id }, "Could not reach Safaricom to settle attempt");
@@ -118,7 +128,7 @@ export async function settleAttemptFromProvider(
   }
 
   if (verdict === "dead") {
-    const won = await db.update(payments)
+    const won = await asHost(tx => tx.update(payments)
       .set({
         status: "failed",
         resultCode: status.resultCode,
@@ -128,13 +138,13 @@ export async function settleAttemptFromProvider(
         eq(payments.id, attempt.id),
         inArray(payments.status, RESOLVABLE_STATUSES),
       ))
-      .returning({ id: payments.id });
+      .returning({ id: payments.id }));
 
     // Report what this call actually did, not what it intended.
     return won.length > 0 ? "dead" : "already_settled";
   }
 
-  const settled = await db.transaction(async (tx) => {
+  const settled = await asHost(async (tx) => {
     const won = await tx.update(payments)
       .set({
         status: "success",
@@ -161,10 +171,10 @@ export async function settleAttemptFromProvider(
   // would leave the guest holding a confirmation for a booking that does not
   // exist. Neither call throws, so nothing here can undo the settlement.
   if (settled.outcome === "paid") {
-    await notifyPaymentReceipt(attempt.id, log);
+    await notifyPaymentReceipt({ host, asHost }, attempt.id, log);
 
     if (settled.bookingConfirmed)
-      await notifyBookingConfirmed(attempt.bookingId, log);
+      await notifyBookingConfirmed({ host, asHost }, attempt.bookingId, log);
   }
 
   return settled.outcome;

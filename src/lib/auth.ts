@@ -2,12 +2,13 @@ import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { phoneNumber } from "better-auth/plugins";
 
-import db from "@/db";
+import { authDb } from "@/db";
 import * as authSchema from "@/db/auth-schema";
 import env from "@/env";
 
-import { emailEnabled, sendEmail } from "./email";
-import { normalizeKenyanPhone, PLACEHOLDER_EMAIL_DOMAIN } from "./phone";
+import { emailDeliverable, emailEnabled, sendEmail } from "./email";
+import { isDeliverableEmail, normalizeKenyanPhone, PLACEHOLDER_EMAIL_DOMAIN } from "./phone";
+import { hostOriginPattern, linkAtCallersAddress } from "./subdomain";
 
 /**
  * Test seam: the most recent OTP issued per phone number. Populated only when
@@ -61,8 +62,12 @@ if (activeAuthMethods.length === 0) {
 export const auth = betterAuth({
   secret: env.BETTER_AUTH_SECRET,
   baseURL: env.BETTER_AUTH_URL,
+  // baseURL's own origin is always trusted; this adds each host's.
+  trustedOrigins: [hostOriginPattern(env.BETTER_AUTH_URL, env.ROOT_DOMAIN)],
 
-  database: drizzleAdapter(db, {
+  // Its own connection (`rentals_auth`): the only role that can read sessions
+  // and password hashes, so the role a host's handlers run as cannot.
+  database: drizzleAdapter(authDb, {
     provider: "pg",
     schema: authSchema,
   }),
@@ -84,16 +89,62 @@ export const auth = betterAuth({
      */
     requireEmailVerification: emailEnabled,
     minPasswordLength: 10,
+
+    /**
+     * Whoever forgot their password may have lost it to somebody, so setting a
+     * new one signs out everywhere the old one was used.
+     */
+    revokeSessionsOnPasswordReset: true,
+
+    /**
+     * Not awaited, and Better Auth answers the same for an address nobody has:
+     * a slower answer for a real one would tell a stranger who has an account.
+     */
+    async sendResetPassword({ user: recipient, token }, request) {
+      if (!isDeliverableEmail(recipient.email))
+        return;
+
+      // Our own page rather than the `url` offered, which goes through Better
+      // Auth at the root domain first and would end on no host's site.
+      const page = new URL("/reset-password", env.BETTER_AUTH_URL);
+      page.searchParams.set("token", token);
+      const link = linkAtCallersAddress(
+        page.toString(),
+        request?.headers.get("origin"),
+        env.BETTER_AUTH_URL,
+        env.ROOT_DOMAIN,
+      );
+
+      if (!emailDeliverable) {
+        // Only without an email provider, which production always has.
+        console.warn(`[dev] Password reset for ${recipient.email}: ${link}`);
+        return;
+      }
+
+      sendEmail({
+        to: recipient.email,
+        subject: "Set a new password",
+        body: `Open this link to set a new password. It works once, for an hour:\n\n${link}\n\n`
+          + `If you didn't ask for this you can ignore this message, and your password stays as it is.`,
+      }).catch(err => console.error("Could not send a password reset email", err));
+    },
   },
 
   emailVerification: {
     sendOnSignUp: emailEnabled,
     autoSignInAfterVerification: true,
-    async sendVerificationEmail({ user: recipient, url }) {
+    async sendVerificationEmail({ user: recipient, url }, request) {
+      const link = linkAtCallersAddress(
+        url,
+        request?.headers.get("origin"),
+        env.BETTER_AUTH_URL,
+        env.ROOT_DOMAIN,
+      );
+
       await sendEmail({
         to: recipient.email,
         subject: "Confirm your email address",
-        body: `Confirm your email address to finish setting up your account:\n\n${url}\n\n`
+        body: `Confirm your email address to finish setting up your account:\n\n${link}\n\n`
           + `If you didn't sign up you can ignore this message — the account cannot be used until it is confirmed.`,
       });
     },
@@ -116,7 +167,7 @@ export const auth = betterAuth({
     additionalFields: {
       role: {
         type: "string",
-        defaultValue: "guest",
+        defaultValue: "user",
         // Never settable from the client — privilege escalation otherwise.
         input: false,
       },
