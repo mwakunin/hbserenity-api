@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 
 import env from "@/env";
 
@@ -97,6 +97,10 @@ function base64url(value: object): string {
  * uploading over its path. Here the folder, the unique name and the refusal to
  * overwrite are all part of what is signed.
  *
+ * ImageKit takes each token once, and a token may hold nothing that is not also
+ * a field of the upload. So what sets two apart goes in the name: phones call
+ * every photo `image.jpg`, and two signed within a second were the same token.
+ *
  * `exp` is deliberately short: a leaked token should stop working in minutes
  * rather than the hour ImageKit permits.
  */
@@ -109,7 +113,7 @@ export function uploadAuth(upload: {
     throw new ImageKitError("ImageKit is not configured");
 
   const parameters = {
-    fileName: safeFileName(upload.fileName),
+    fileName: `${randomBytes(4).toString("hex")}-${safeFileName(upload.fileName)}`,
     folder: `${hostFolder(upload.hostId)}/${upload.folder}`,
     // Strings, not booleans: the token has to match the form fields.
     useUniqueFileName: "true",

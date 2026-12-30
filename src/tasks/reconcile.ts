@@ -52,13 +52,19 @@ const logger = {
 
 /**
  * One host's sweep. Every read and write in it is theirs alone. Returns how many
- * of their payments need a person to look at them.
+ * of their payments need a person to look at them, and whether asking Safaricom
+ * about the open ones failed.
  */
-async function sweep(host: CurrentHost): Promise<number> {
+async function sweep(host: CurrentHost): Promise<{ needingAttention: number; paymentsFailed: boolean }> {
   const asHost = runFor(host.id);
 
-  // Settle attempts whose outcome was never confirmed.
-  const payments = await reconcilePayments({ host, asHost }, logger);
+  // Settle attempts whose outcome was never confirmed. The rest does not depend
+  // on it: with keys that no longer decrypt, stays still end, and the payments
+  // nobody could settle are the very ones to point out.
+  const payments = await reconcilePayments({ host, asHost }, logger).catch((err) => {
+    logError({ host: host.subdomain, err: String(err) }, "This host's payments could not be reconciled");
+    return null;
+  });
 
   // Free attempts that never reached a push, so retries are not blocked.
   const releasedUndispatched = await asHost(releaseUndispatched);
@@ -86,7 +92,7 @@ async function sweep(host: CurrentHost): Promise<number> {
     );
   }
 
-  return attention.length;
+  return { needingAttention: attention.length, paymentsFailed: payments === null };
 }
 
 async function main() {
@@ -110,7 +116,10 @@ async function main() {
   // decrypt must not stop everybody else's payments from settling.
   for (const host of everyHost) {
     try {
-      needingAttention += await sweep(host);
+      const swept = await sweep(host);
+      needingAttention += swept.needingAttention;
+      if (swept.paymentsFailed)
+        failed.push(host.subdomain);
     }
     catch (err) {
       failed.push(host.subdomain);

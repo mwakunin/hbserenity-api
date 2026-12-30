@@ -72,6 +72,20 @@ describe("a forgotten password", () => {
     expect((await post("sign-in/email", { email, password: NEW })).status).toBe(200);
   });
 
+  it("works once for two people using it at the same moment", async () => {
+    const email = nextEmail();
+    await signUpWithEmail(email, OLD);
+    const token = (await linkFor(email)).searchParams.get("token");
+    const passwords = [NEW, "a-third-password"];
+
+    const answers = await Promise.all(passwords.map(newPassword => post("reset-password", { newPassword, token })));
+
+    expect(answers.map(res => res.status).sort()).toEqual([200, 400]);
+    // And the password is the one that was told it had worked.
+    const won = passwords[answers.findIndex(res => res.status === 200)];
+    expect((await post("sign-in/email", { email, password: won })).status).toBe(200);
+  });
+
   it("signs out whoever was using the old one", async () => {
     const email = nextEmail();
     const before = await signUpWithEmail(email, OLD);

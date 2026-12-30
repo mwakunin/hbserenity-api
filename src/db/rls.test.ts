@@ -242,6 +242,15 @@ describe("row-level security", () => {
         guestCount: 1,
         totalAmountCents: 100_000,
       }).returning();
+      const [myBooking] = await db.insert(bookings).values({
+        hostId: testHost.id,
+        propertyId: mine.id,
+        guestId: guest.id,
+        checkIn: dayFromNow(10),
+        checkOut: dayFromNow(12),
+        guestCount: 1,
+        totalAmountCents: 100_000,
+      }).returning();
       const [payment] = await db.insert(payments).values({
         hostId: other.id,
         bookingId: booking.id,
@@ -250,13 +259,13 @@ describe("row-level security", () => {
         status: "success",
       }).returning();
 
-      return { other, guest, mine, theirs, booking, payment };
+      return { other, guest, mine, theirs, booking, myBooking, payment };
     }
 
     type Setup = Awaited<ReturnType<typeof twoHosts>>;
 
-    it.each<[string, (tx: typeof db, s: Setup) => Promise<unknown>]>([
-      ["a booking of another host's home", (tx, { theirs, guest }) => tx.insert(bookings).values({
+    it.each<[string, string, (tx: typeof db, s: Setup) => Promise<unknown>]>([
+      ["a booking of another host's home", "bookings_property_fk", (tx, { theirs, guest }) => tx.insert(bookings).values({
         hostId: testHost.id,
         propertyId: theirs.id,
         guestId: guest.id,
@@ -265,13 +274,13 @@ describe("row-level security", () => {
         guestCount: 1,
         totalAmountCents: 100_000,
       })],
-      ["a payment for another host's booking", (tx, { booking }) => tx.insert(payments).values({
+      ["a payment for another host's booking", "payments_booking_fk", (tx, { booking }) => tx.insert(payments).values({
         hostId: testHost.id,
         bookingId: booking.id,
         amountCents: 100_000,
         phoneNumber: "+254712345678",
       })],
-      ["a refund of another host's payment", (tx, { payment, guest }) => tx.insert(refunds).values({
+      ["a refund of another host's payment", "refunds_payment_fk", (tx, { payment, guest }) => tx.insert(refunds).values({
         hostId: testHost.id,
         paymentId: payment.id,
         amountCents: 100_000,
@@ -279,24 +288,34 @@ describe("row-level security", () => {
         reason: "Not theirs to give",
         issuedBy: guest.id,
       })],
-      ["a photo on another host's home", (tx, { theirs }) => tx.insert(propertyImages).values({
+      ["a photo on another host's home", "property_images_property_fk", (tx, { theirs }) => tx.insert(propertyImages).values({
         hostId: testHost.id,
         propertyId: theirs.id,
         url: "https://cdn.test/a.jpg",
         fileId: "a",
       })],
-      ["a review of another host's booking", (tx, { theirs, booking, guest }) => tx.insert(reviews).values({
+      // Two keys, so each row breaks one of them: with both broken, losing
+      // either would go unnoticed.
+      ["a review of another host's booking", "reviews_booking_fk", (tx, { mine, booking, guest }) => tx.insert(reviews).values({
         hostId: testHost.id,
-        propertyId: theirs.id,
+        propertyId: mine.id,
         bookingId: booking.id,
         guestId: guest.id,
         rating: 1,
       })],
-    ])("refuses %s", async (_case, write) => {
+      ["a review of another host's home", "reviews_property_fk", (tx, { theirs, myBooking, guest }) => tx.insert(reviews).values({
+        hostId: testHost.id,
+        propertyId: theirs.id,
+        bookingId: myBooking.id,
+        guestId: guest.id,
+        rating: 1,
+      })],
+    ])("refuses %s", async (_case, constraint, write) => {
       const setup = await twoHosts();
       const err = await errorFrom(() => write(db, setup));
 
       expect(isForeignKeyViolation(err)).toBe(true);
+      expect(pgConstraintName(err)).toBe(constraint);
     });
 
     it("refuses another host's amenity on one's own home", async () => {
