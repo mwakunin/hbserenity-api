@@ -208,8 +208,11 @@ export const listForProperty: TenantRouteHandler<ListForPropertyRoute> = async (
 };
 
 export const patch: TenantRouteHandler<PatchRoute> = async (c) => {
+  const { db, host } = c.var;
   const { id } = c.req.valid("param");
   const body = c.req.valid("json");
+
+  await requireStillAdmin(db, host.id, c.var.user!.id);
 
   try {
     return await setImage(c, id, body);
@@ -270,12 +273,15 @@ async function setImage(
 };
 
 export const remove: HostRouteHandler<RemoveRoute> = async (c) => {
-  const { asHost } = c.var;
+  const { asHost, host } = c.var;
   const { id } = c.req.valid("param");
 
-  const [image] = await asHost(tx => tx.select()
-    .from(propertyImages)
-    .where(eq(propertyImages.id, id)));
+  const [image] = await asHost(async (tx) => {
+    // Here and not with the record below: by then the file is gone for good.
+    await requireStillAdmin(tx, host.id, c.var.user!.id);
+
+    return tx.select().from(propertyImages).where(eq(propertyImages.id, id));
+  });
 
   if (!image) {
     return c.json(

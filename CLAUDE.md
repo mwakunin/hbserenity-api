@@ -69,15 +69,17 @@ owner. `env.ts` refuses to boot if two connections share a role.
 
 **Two kinds of authority, never mixed.** `memberships` says who runs which host
 (`requireMembershipRole("admin")`, `isHostAdmin(c)`); `user.role` is only
-`user` or `superadmin`, the operator. An operator has no way into a host's
-bookings unless that host's admins add them. Guests need no membership, and one
-account works at every host.
+`user` or `superadmin`, the operator. Being the operator opens none of a host's
+own routes. They can still give anybody a membership, themselves included
+(`POST /superadmin/hosts/{id}/staff`), and it then shows in that host's staff
+list. Guests need no membership, and one account works at every host.
 
 **A change that would outlast somebody's access asks again.** The membership is
-read when the request begins, and they can be removed while it waits. So who has
-access, and whatever is on the host itself (paybill, address, logo, contacts),
-is changed after `requireStillAdmin` (`lib/host-admins.ts`), called first in the
-transaction that writes.
+read when the request begins, and they can be removed while it waits. So
+`requireStillAdmin` (`lib/host-admins.ts`) comes first in the transaction that
+changes who has access, anything on the host itself (paybill, address, logo,
+contacts), or a photo. A photo's file cannot be brought back, so there it comes
+before the file is deleted.
 
 **M-Pesa is per host.** The number, keys and callback token are on the host's row;
 the keys are encrypted (`lib/crypto.ts`) and no endpoint returns them. With a
