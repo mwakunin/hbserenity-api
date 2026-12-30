@@ -82,7 +82,7 @@ describe("how a host's site looks, and where it is", () => {
       expect(res.status).toBe(200);
       expect((await res.json()).fields).toMatchObject({
         folder: `/hosts/${testHost.id}/site`,
-        fileName: "logo.png",
+        fileName: expect.stringMatching(/^[0-9a-f]{8}-logo\.png$/),
       });
     });
 

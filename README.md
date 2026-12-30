@@ -306,6 +306,33 @@ give both roles real passwords with `ALTER ROLE`. The API refuses to start with
 the development ones, or if any two of its three connections share a role. The
 owner in `DATABASE_URL` must be a superuser or hold `BYPASSRLS`.
 
+### Upgrading a single-host installation
+
+Migration `0016` moves a database from one business to many hosts, and the
+versions on either side of it do not work with each other's database. So this
+release needs the site to be down for a few minutes, unlike an ordinary one:
+
+1. **Take the website down, and leave the old API running.** No new payment can
+   start, while Safaricom can still answer the ones already sent. It answers to
+   `/mpesa/callback`, which the new version does not have.
+2. **After five minutes, run the old version's reconciliation**, until it reports
+   no unresolved payments. The new version has no paybill keys until step 7, so
+   it cannot ask Safaricom about anything left over.
+3. **Stop the old API and its scheduled reconciliation, then back up the
+   database.** From here, going back means restoring this backup: the old
+   version cannot save a booking once the migration has run.
+4. Run `db/roles.sql` and set the passwords, as above.
+5. Bring `.env.production` in line with `.env.example`, run the migrations with
+   the new image, then start it.
+6. Put the new website up, and schedule the new version's reconciliation.
+   Everything that was there belongs to a first host at the address `serenity`,
+   run by the accounts that had the `admin` role.
+7. One of them signs in and enters the paybill and its keys in the settings.
+   They are kept per host now, no longer read from `MPESA_CONSUMER_KEY` and the
+   like, and until they are in, guests cannot pay.
+
+Nobody becomes the operator by migrating. See [The first host](#the-first-host).
+
 ## Reconciliation
 
 Reconciliation **does not run on a timer** — schedule it yourself, every few

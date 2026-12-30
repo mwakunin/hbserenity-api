@@ -505,7 +505,9 @@ Non-default dev ports are deliberate: another project on this machine binds
   apart is this API's job. Each host has a folder, `/hosts/<host id>`, and both
   ends are held to it. `uploadAuth()` uses ImageKit's V2 upload, whose token is
   a JWT over every parameter, so the folder and the refusal to overwrite are
-  part of what is signed. Do not go back to V1: its signature covers only a
+  part of what is signed. Each token works once, and what makes one different
+  from the next is the random start of the file name: ImageKit allows nothing in
+  a token that is not also sent as a field. Do not go back to V1: its signature covers only a
   random token and an expiry, so the browser picks the path, and one host's
   admin could replace another host's photo by uploading over it. `attach` then
   refuses a file whose `filePath` is outside the folder, because removing a

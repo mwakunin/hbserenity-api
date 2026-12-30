@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TestUser } from "@/test/helpers";
 
 import db from "@/db";
-import { hosts, subscriptionPayments } from "@/db/schema";
+import { hosts, memberships, subscriptionPayments } from "@/db/schema";
 import { addDays, addMonths, todayInBusinessZone } from "@/lib/dates";
 import { sentEmails } from "@/lib/email";
 import { resetTokenCache } from "@/lib/mpesa";
@@ -416,6 +416,20 @@ describe("what a host pays us", () => {
 
       expect(await sendBillingNotices(log)).toBe(0);
       expect(sentEmails).toEqual([]);
+    });
+
+    it("wait until somebody at the host has an address", async () => {
+      await given({ paidUntil: addDays(TODAY, 1) });
+      const staff = eq(memberships.hostId, testHost.id);
+      await db.update(memberships).set({ isActive: false }).where(staff);
+      // Signed up by phone, so the address on the account is a made-up one.
+      await addMembership((await signIn(nextPhone())).id, testHost.id);
+
+      expect(await sendBillingNotices(log)).toBe(0);
+
+      await db.update(memberships).set({ isActive: true }).where(staff);
+      expect(await sendBillingNotices(log)).toBe(1);
+      expect(sentTo()).toContain(email);
     });
 
     it("are tried again if the mail could not be sent", async () => {
