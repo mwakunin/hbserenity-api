@@ -29,6 +29,33 @@ function staffOf(db: AppDb) {
     .innerJoin(user, eq(user.id, memberships.userId));
 }
 
+/**
+ * Waits for any other change to who runs this host, then says whether the
+ * person asking still does.
+ *
+ * Their membership was read when the request began. Without asking again,
+ * somebody removed in the meantime could put themselves back, or let another
+ * account in. It has to be a statement of its own: one that waited for the lock
+ * would still see what was there before it.
+ *
+ * The lock is on the HOST row, not on the memberships: two admins removing each
+ * other would each lock the row the other needs and deadlock.
+ */
+async function stillRunsHost(db: AppDb, hostId: string, userId: string) {
+  await db.select({ id: hosts.id }).from(hosts).where(eq(hosts.id, hostId)).for("update");
+
+  const [membership] = await db.select({ id: memberships.id })
+    .from(memberships)
+    .where(and(
+      eq(memberships.userId, userId),
+      eq(memberships.role, "admin"),
+      eq(memberships.isActive, true),
+    ))
+    .limit(1);
+
+  return membership !== undefined;
+}
+
 export const list: TenantRouteHandler<ListRoute> = async (c) => {
   const data = await staffOf(c.var.db).orderBy(asc(user.name), asc(memberships.id));
 
@@ -38,6 +65,9 @@ export const list: TenantRouteHandler<ListRoute> = async (c) => {
 export const add: TenantRouteHandler<AddRoute> = async (c) => {
   const { db, host } = c.var;
   const { email, role } = c.req.valid("json");
+
+  if (!await stillRunsHost(db, host.id, c.var.user!.id))
+    return c.json({ message: HttpStatusPhrases.FORBIDDEN }, HttpStatusCodes.FORBIDDEN);
 
   const [person] = await db.select({ id: user.id }).from(user).where(eq(user.email, email));
 
@@ -68,16 +98,11 @@ export const update: TenantRouteHandler<UpdateRoute> = async (c) => {
   const { id } = c.req.valid("param");
   const { isActive } = c.req.valid("json");
 
-  /*
-   * A host must not be able to lock themselves out, so the last admin stays.
-   *
-   * The lock is on the HOST row, not on the other admins: two admins removing
-   * each other would each lock the row the other needs and deadlock. Waiting
-   * for one common row, the second sees the first's change and is refused.
-   */
-  if (!isActive) {
-    await db.select({ id: hosts.id }).from(hosts).where(eq(hosts.id, host.id)).for("update");
+  if (!await stillRunsHost(db, host.id, c.var.user!.id))
+    return c.json({ message: HttpStatusPhrases.FORBIDDEN }, HttpStatusCodes.FORBIDDEN);
 
+  // A host must not be able to lock themselves out, so the last admin stays.
+  if (!isActive) {
     const [other] = await db.select({ id: memberships.id })
       .from(memberships)
       .where(and(
