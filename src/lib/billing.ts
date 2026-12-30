@@ -74,6 +74,11 @@ export function lastBookingDay(paidUntil: string, charged: Billing | null = bill
  * Paying late carries on from the day that was missed, since the bookings never
  * stopped. After they have stopped, the days without them are not charged: the
  * new month begins today, so the day before is the one it follows.
+ *
+ * A month is counted both from the day before it and from its own first day, and
+ * the later end is given. From the day before alone, the one beginning on 1 March
+ * would end on the 28th, as February does; from its first day alone, the one
+ * beginning on 31 January would end on 27 February.
  */
 export function renewedUntil(
   paidUntil: string,
@@ -82,7 +87,10 @@ export function renewedUntil(
   today = todayInBusinessZone(),
 ): string {
   const lastDay = today <= lastBookingDay(paidUntil, charged) ? paidUntil : addDays(today, -1);
-  return addMonths(lastDay, months);
+  const fromDayBefore = addMonths(lastDay, months);
+  const fromFirstDay = addDays(addMonths(addDays(lastDay, 1), months), -1);
+
+  return fromFirstDay > fromDayBefore ? fromFirstDay : fromDayBefore;
 }
 
 /**
