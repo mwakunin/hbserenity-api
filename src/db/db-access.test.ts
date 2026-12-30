@@ -101,14 +101,32 @@ async function sourceFiles(dir: string): Promise<string[]> {
   return found;
 }
 
+/** The connection module, `src/db/index.ts`, as the folder it stands for. */
+const DB_MODULE = path.join(SRC, "db");
+
 /**
- * The connection module, however it is spelled.
+ * Whether a specifier means the connection module, however it is spelled.
  *
- * Anchored, unlike the pattern this replaced: `@/db/schema` and `@/lib/db-errors`
- * are different modules and must not match. `index.js` too: bundler
- * resolution maps it to `index.ts`, so it reaches the same connections.
+ * Followed to a file rather than matched as text, since what a relative path
+ * means depends on who writes it: `"."` is this module inside `src/db` and some
+ * other one everywhere else. `index.js` counts too, because bundler resolution
+ * maps it to `index.ts`.
  */
-const DB_MODULE = /^(?:@\/db|\.\.?\/(?:\.\.\/)*db)(?:\/index(?:\.js)?)?$/;
+function isDbModule(specifier: string, importer: string): boolean {
+  let target: string;
+
+  if (specifier.startsWith("@/"))
+    target = path.join(SRC, specifier.slice(2));
+  else if (specifier.startsWith("."))
+    target = path.resolve(path.dirname(importer), specifier);
+  else
+    return false;
+
+  return target.replace(/\/index(?:\.[jt]s)?$/, "") === DB_MODULE;
+}
+
+/** Where a snippet under test pretends to be, unless it says otherwise. */
+const PROBE = path.join(SRC, "lib/probe.ts");
 
 /**
  * Every export a namespace-style import reaches.
@@ -146,7 +164,7 @@ const CONNECTION_EXPORTS = new Set(["pool", "appDb", "appPool", "authDb", "authP
  *
  * TypeScript is already a devDependency, so this costs nothing to run.
  */
-function dbImportsIn(source: string, fileName = "probe.ts"): string[] {
+function dbImportsIn(source: string, fileName = PROBE): string[] {
   const names: string[] = [];
   const tree = ts.createSourceFile(
     fileName,
@@ -168,7 +186,7 @@ function dbImportsIn(source: string, fileName = "probe.ts"): string[] {
     if (ts.isImportDeclaration(node)) {
       const specifier = literalSpecifier(node.moduleSpecifier);
 
-      if (specifier && DB_MODULE.test(specifier))
+      if (specifier && isDbModule(specifier, fileName))
         names.push(...staticImportNames(node.importClause));
     }
 
@@ -182,7 +200,7 @@ function dbImportsIn(source: string, fileName = "probe.ts"): string[] {
     if (ts.isExportDeclaration(node) && node.moduleSpecifier && !node.isTypeOnly) {
       const specifier = literalSpecifier(node.moduleSpecifier);
 
-      if (specifier && DB_MODULE.test(specifier)) {
+      if (specifier && isDbModule(specifier, fileName)) {
         if (!node.exportClause || ts.isNamespaceExport(node.exportClause)) {
           // `export * from` / `export * as m from` — everything.
           names.push(...ALL_CONNECTIONS);
@@ -220,7 +238,7 @@ function dbImportsIn(source: string, fileName = "probe.ts"): string[] {
            */
           names.push(...ALL_CONNECTIONS);
         }
-        else if (DB_MODULE.test(specifier)) {
+        else if (isDbModule(specifier, fileName)) {
           // A dynamic import yields the whole module namespace, so it takes
           // everything regardless of what the caller destructures off it.
           names.push(...ALL_CONNECTIONS);
@@ -298,7 +316,7 @@ describe("database access", { timeout: 30_000 }, () => {
 
     for (const file of files) {
       const rel = relativeToSrc(file);
-      const imports = dbImportsIn(await readFile(file, "utf8"));
+      const imports = dbImportsIn(await readFile(file, "utf8"), file);
 
       const usesOwner = imports.includes("default") || imports.includes("pool");
       if (usesOwner && !OWNER_ALLOWLIST.has(rel))
@@ -319,7 +337,7 @@ describe("database access", { timeout: 30_000 }, () => {
 
     for (const file of files) {
       const rel = relativeToSrc(file);
-      const imports = dbImportsIn(await readFile(file, "utf8"));
+      const imports = dbImportsIn(await readFile(file, "utf8"), file);
 
       const usesAppDb = imports.includes("appDb") || imports.includes("appPool");
       if (usesAppDb && !APP_DB_ALLOWLIST.has(rel))
@@ -340,7 +358,7 @@ describe("database access", { timeout: 30_000 }, () => {
 
     for (const file of files) {
       const rel = relativeToSrc(file);
-      const imports = dbImportsIn(await readFile(file, "utf8"));
+      const imports = dbImportsIn(await readFile(file, "utf8"), file);
 
       const usesAuthDb = imports.includes("authDb") || imports.includes("authPool");
       if (usesAuthDb && !AUTH_DB_ALLOWLIST.has(rel))
@@ -386,6 +404,31 @@ describe("database access", { timeout: 30_000 }, () => {
     ["no whitespace", `import{default as d}from"@/db";`],
   ])("sees through %s", (_case, source) => {
     expect(dbImportsIn(source)).toContain("default");
+  });
+
+  it.each([
+    ["db/probe.ts", "."],
+    ["db/probe.ts", "./index"],
+    ["db/probe.ts", "../db"],
+    ["index.ts", "./db"],
+    ["routes/bookings/probe.ts", "../../db/index.js"],
+  ])("follows a relative path from %s: %s", (rel, specifier) => {
+    const file = path.join(SRC, rel);
+
+    expect(dbImportsIn(`import db from "${specifier}";`, file)).toEqual(["default"]);
+    expect(dbImportsIn(`await import("${specifier}");`, file)).toContain("appDb");
+  });
+
+  it("does not take another folder's index for the connection module", () => {
+    expect(dbImportsIn(`import x from ".";`, path.join(SRC, "lib/probe.ts"))).toEqual([]);
+    expect(dbImportsIn(`import x from "./index";`, path.join(SRC, "lib/probe.ts"))).toEqual([]);
+  });
+
+  it("sees the import in the one file that opens tenant transactions", async () => {
+    // It says `from "."`, which the guard once read as some other module.
+    const file = path.join(SRC, "db/tenant-transaction.ts");
+
+    expect(dbImportsIn(await readFile(file, "utf8"), file)).toEqual(["appDb"]);
   });
 
   it("treats a namespace import as taking everything", () => {
@@ -480,7 +523,7 @@ describe("database access", { timeout: 30_000 }, () => {
     ["awaited named", `const { pool } = await import("@/db");`],
     ["via /index", `const m = await import("@/db/index");`],
     ["relative", `const m = await import("../db");`],
-    ["relative /index", `const m = await import("../../db/index");`],
+    ["relative /index", `const m = await import("../db/index");`],
     ["no await", `const p = import("@/db");`],
     ["single quotes and spacing", `await import( '@/db' )`],
   ])("sees a dynamic import: %s", (_case, source) => {

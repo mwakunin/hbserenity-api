@@ -349,6 +349,14 @@ export async function sendBillingNotices(log: Logger): Promise<number> {
       .innerJoin(user, eq(user.id, memberships.userId))
       .where(and(eq(memberships.hostId, host.id), eq(memberships.isActive, true)));
 
+    const recipients = admins.filter(admin => isDeliverableEmail(admin.email));
+
+    if (recipients.length === 0) {
+      // Not marked either: they are told once somebody has an address.
+      log.warn({ hostId: host.id, notice }, "Nobody at this host can be written to about their plan");
+      continue;
+    }
+
     const settings = siteUrl(host.subdomain, "/admin/settings", env.BETTER_AUTH_URL, env.ROOT_DOMAIN);
     const last = host.status === "trial" ? "Your free trial" : "Your plan";
     const message = notice === "ending"
@@ -365,7 +373,7 @@ export async function sendBillingNotices(log: Logger): Promise<number> {
         };
 
     try {
-      for (const { email } of admins.filter(admin => isDeliverableEmail(admin.email)))
+      for (const { email } of recipients)
         await sendEmail({ to: email, ...message });
     }
     catch (err) {

@@ -7,6 +7,7 @@ import type { TestUser } from "@/test/helpers";
 
 import db from "@/db";
 import { propertyImages } from "@/db/schema";
+import { uploadAuth } from "@/lib/imagekit";
 import {
   addMembership,
   app,
@@ -145,7 +146,7 @@ describe("property images", () => {
       expect(signed).toEqual(fields);
       expect(exp).toBeGreaterThan(iat);
       expect(fields).toEqual({
-        fileName: "a.jpg",
+        fileName: expect.stringMatching(/^[0-9a-f]{8}-a\.jpg$/),
         folder: `/hosts/${testHost.id}/${propertyId}`,
         useUniqueFileName: "true",
         overwriteFile: "false",
@@ -160,8 +161,21 @@ describe("property images", () => {
     ])("keeps a file called %s inside the folder", async (fileName, expected) => {
       const { fields } = await (await uploadAuthFor(admin, propertyId, { fileName })).json();
 
-      expect(fields.fileName).toBe(expected);
+      expect(fields.fileName.replace(/^[0-9a-f]{8}-/, "")).toBe(expected);
       expect(fields.folder).toBe(`/hosts/${testHost.id}/${propertyId}`);
+    });
+
+    // ImageKit takes a token once. Phones call every photo `image.jpg`, so two
+    // chosen together differ in nothing but what we add.
+    it("gives two photos of the same name a token each, in the same second", async () => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now());
+
+      const [one, two] = [uploadAuth, uploadAuth].map(sign =>
+        sign({ hostId: testHost.id, folder: propertyId, fileName: "image.jpg" }));
+
+      vi.mocked(Date.now).mockRestore();
+      expect(two.expire).toBe(one.expire);
+      expect(two.fields.token).not.toBe(one.fields.token);
     });
 
     it("422s without a file name", async () => {

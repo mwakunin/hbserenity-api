@@ -2,7 +2,7 @@ import { HTTPException } from "hono/http-exception";
 import { describe, expect, it } from "vitest";
 
 import { createRouter, createTestApp } from "@/lib/create-app";
-import { requestLogMessage } from "@/middlewares/pino-logger";
+import { requestLogFields, requestLogMessage } from "@/middlewares/pino-logger";
 
 import { summarizeError } from "./error-summary";
 
@@ -56,6 +56,42 @@ describe("the error handler", () => {
 
     expect(res.status).toBe(403);
     expect(await res.text()).toBe("Not for you");
+  });
+});
+
+describe("what a request leaves in the log", () => {
+  /** The fields for one request, read inside a handler as the logger would. */
+  async function fieldsFor(path: string, headers: Record<string, string> = {}) {
+    let fields: unknown;
+    const probe = createRouter();
+    probe.all("*", (c) => {
+      fields = requestLogFields(c);
+      return c.body(null);
+    });
+    await probe.request(path, { method: "POST", headers });
+    return fields;
+  }
+
+  it.each([
+    ["/mpesa/callback/a-host-token", "/mpesa/callback/[token]"],
+    ["/mpesa/callback/plan/a-payment-token", "/mpesa/callback/plan/[token]"],
+    // `strict: false` serves both, so a trailing slash must not bring it back.
+    ["/mpesa/callback/a-host-token/", "/mpesa/callback/[token]"],
+    ["/bookings/4651e634-a530-4484-9b09-9616a28f35e3", "/bookings/4651e634-a530-4484-9b09-9616a28f35e3"],
+  ])("writes %s as %s", async (path, url) => {
+    expect(await fieldsFor(path)).toMatchObject({ req: { url, method: "POST" } });
+  });
+
+  it("keeps the session, and the page somebody came from, out of it", async () => {
+    const fields = await fieldsFor("/bookings", {
+      "cookie": "better-auth.session_token=a-session",
+      "authorization": "Bearer a-session",
+      "referer": "https://serenity.example.test/reset-password?token=a-reset-token",
+      "user-agent": "a-browser",
+    });
+
+    expect(JSON.stringify(fields)).not.toMatch(/a-session|a-reset-token/);
+    expect(fields).toMatchObject({ req: { headers: { "user-agent": "a-browser" } } });
   });
 });
 

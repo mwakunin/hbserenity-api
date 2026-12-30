@@ -96,18 +96,22 @@ ALTER TABLE "reviews" ADD COLUMN "host_id" uuid;
 --> statement-breakpoint
 
 -- Existing rows, parents first.
+--
+-- Only `admin` accounts become administrators of the first host. The old `host`
+-- role could do no more than a guest, so whoever had it is not handed the
+-- payments and refunds of a business here: an administrator can add them.
 DO $$
 DECLARE
   first_host uuid;
 BEGIN
   IF EXISTS (SELECT 1 FROM "properties")
-     OR EXISTS (SELECT 1 FROM "user" WHERE "role" IN ('admin', 'host')) THEN
+     OR EXISTS (SELECT 1 FROM "user" WHERE "role" = 'admin') THEN
     INSERT INTO "hosts" ("name", "subdomain", "status")
       VALUES ('Homes by Serenity', 'serenity', 'active')
       RETURNING "id" INTO first_host;
 
     INSERT INTO "memberships" ("host_id", "user_id", "role")
-      SELECT first_host, "id", 'admin' FROM "user" WHERE "role" IN ('admin', 'host');
+      SELECT first_host, "id", 'admin' FROM "user" WHERE "role" = 'admin';
 
     UPDATE "properties" SET "host_id" = first_host;
     UPDATE "amenities" SET "host_id" = first_host;

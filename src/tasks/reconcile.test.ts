@@ -80,12 +80,14 @@ describe("the scheduled sweep", () => {
     // so the others are only reached by carrying on.
     const broken = await makeHost({ subdomain: "aaa-broken" });
     await db.update(hosts).set({ mpesaCredentials: "not-something-we-encrypted" }).where(eq(hosts.id, broken.id));
-    const stay = await finishedStay(testHost.id);
+    // Their own finished stay too: it has nothing to do with their keys.
+    const stays = [await finishedStay(testHost.id), await finishedStay(broken.id)];
 
     const { code, output } = await run();
 
     expect(code).not.toBe(0);
     expect(output).toContain("aaa-broken");
-    expect(await statusOf(stay)).toBe("completed");
+    for (const id of stays)
+      expect(await statusOf(id)).toBe("completed");
   }, 90_000);
 });
