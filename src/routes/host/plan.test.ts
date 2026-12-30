@@ -5,7 +5,8 @@ import type { TestUser } from "@/test/helpers";
 
 import db from "@/db";
 import { hosts, memberships, subscriptionPayments } from "@/db/schema";
-import { addDays, addMonths, todayInBusinessZone } from "@/lib/dates";
+import { renewedUntil } from "@/lib/billing";
+import { addDays, todayInBusinessZone } from "@/lib/dates";
 import { sentEmails } from "@/lib/email";
 import { resetTokenCache } from "@/lib/mpesa";
 import { sendBillingNotices, sweepSubscriptionPayments } from "@/lib/subscriptions";
@@ -168,7 +169,7 @@ describe("what a host pays us", () => {
 
       expect(await theHost()).toMatchObject({
         status: "active",
-        paidUntil: addMonths(addDays(TODAY, 3), 2),
+        paidUntil: renewedUntil(addDays(TODAY, 3), 2),
       });
       expect((await plan()).payments).toMatchObject([{ status: "success", mpesaReceiptNumber: "SFK1ABCDEF" }]);
     });
@@ -178,7 +179,7 @@ describe("what a host pays us", () => {
       await Promise.all([callback(), callback()]);
       await callback();
 
-      expect((await theHost()).paidUntil).toBe(addMonths(addDays(TODAY, 3), 1));
+      expect((await theHost()).paidUntil).toBe(renewedUntil(addDays(TODAY, 3), 1));
     });
 
     it("adds nothing on a callback's word alone", async () => {
@@ -255,7 +256,7 @@ describe("what a host pays us", () => {
 
       await callback(pushes[0], { checkoutId: "ws_CO_first_heard_of" });
 
-      expect((await theHost()).paidUntil).toBe(addMonths(addDays(TODAY, 3), 1));
+      expect((await theHost()).paidUntil).toBe(renewedUntil(addDays(TODAY, 3), 1));
     });
 
     it("finds out about the last one before sending another", async () => {
@@ -266,7 +267,7 @@ describe("what a host pays us", () => {
 
       expect(res.status).toBe(409);
       expect((await res.json()).message).toMatch(/confirmed/);
-      expect((await theHost()).paidUntil).toBe(addMonths(addDays(TODAY, 3), 1));
+      expect((await theHost()).paidUntil).toBe(renewedUntil(addDays(TODAY, 3), 1));
     });
 
     it.each([
@@ -286,7 +287,7 @@ describe("what a host pays us", () => {
       expect(res.status).toBe(409);
       expect((await res.json()).message).toMatch(/confirmed/);
       expect(pushes).toHaveLength(1);
-      expect((await theHost()).paidUntil).toBe(addMonths(addDays(TODAY, 3), 1));
+      expect((await theHost()).paidUntil).toBe(renewedUntil(addDays(TODAY, 3), 1));
     });
 
     it("sends another when the last one fails while we ask about it", async () => {
@@ -310,7 +311,7 @@ describe("what a host pays us", () => {
       await callback(pushes[0]);
       await callback(pushes[1]);
 
-      expect((await theHost()).paidUntil).toBe(addMonths(addMonths(addDays(TODAY, 3), 1), 1));
+      expect((await theHost()).paidUntil).toBe(renewedUntil(renewedUntil(addDays(TODAY, 3), 1), 1));
     });
 
     it("is refused when there is nothing to pay", async () => {
@@ -382,7 +383,7 @@ describe("what a host pays us", () => {
       await callback();
 
       expect(await openToBookings()).toBe(true);
-      expect((await theHost()).paidUntil).toBe(addMonths(addDays(TODAY, -1), 1));
+      expect((await theHost()).paidUntil).toBe(renewedUntil(addDays(TODAY, -60), 1));
     });
   });
 
@@ -394,7 +395,7 @@ describe("what a host pays us", () => {
 
       await age(4);
       expect(await sweepSubscriptionPayments(log)).toEqual({ examined: 1, paid: 1 });
-      expect((await theHost()).paidUntil).toBe(addMonths(TODAY, 1));
+      expect((await theHost()).paidUntil).toBe(renewedUntil(TODAY, 1));
 
       expect(await sweepSubscriptionPayments(log)).toEqual({ examined: 0, paid: 0 });
     });
