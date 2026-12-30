@@ -6,6 +6,7 @@ import { createErrorSchema, createMessageObjectSchema } from "stoker/openapi/sch
 import { tooManyRequestsSchema, unauthorizedSchema } from "@/lib/constants";
 import { requireAuth } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { fromSafaricom } from "@/middlewares/safaricom";
 import { mpesaAckSchema, mpesaCallbackSchema } from "@/routes/payments/payments.schemas";
 
 import { mySitesSchema, offerSchema, openedSiteSchema, openSiteSchema } from "./hosting.schemas";
@@ -82,6 +83,7 @@ export const planCallback = createRoute({
     "Public and unauthenticated, like the callback for guests' payments, and "
     + "believed as little: the token says which payment it is about, and "
     + "Safaricom is asked before anything changes. Always answers 200.",
+  middleware: [fromSafaricom],
   request: {
     params: z.object({ token: z.string() }),
     body: jsonContentRequired(mpesaCallbackSchema, "Safaricom's callback envelope"),

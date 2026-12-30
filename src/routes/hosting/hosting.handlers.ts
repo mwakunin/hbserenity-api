@@ -4,7 +4,7 @@ import type { AppRouteHandler } from "@/lib/types";
 
 import { billing } from "@/lib/billing";
 import { hostsRunBy, MAX_HOSTS_PER_PERSON, openHost } from "@/lib/host-sites";
-import { isAllowedCallbackIp, MPESA_ACK, parseCallback } from "@/lib/mpesa";
+import { MPESA_ACK, parseCallback } from "@/lib/mpesa";
 import { settleFromCallback } from "@/lib/subscriptions";
 
 import type { GetOfferRoute, ListMineRoute, OpenRoute, PlanCallbackRoute } from "./hosting.routes";
@@ -37,12 +37,9 @@ export const open: AppRouteHandler<OpenRoute> = async (c) => {
 
 export const planCallback: AppRouteHandler<PlanCallbackRoute> = async (c) => {
   const log = c.var.logger;
-  const ip = c.req.header("x-forwarded-for")?.split(",")[0].trim() ?? c.req.header("x-real-ip");
   const parsed = parseCallback(c.req.valid("json"));
 
-  if (!isAllowedCallbackIp(ip))
-    log.warn({ ip }, "M-Pesa callback from a non-allowlisted address; ignored");
-  else if (!parsed)
+  if (!parsed)
     log.warn("M-Pesa callback could not be parsed; ignored");
   else
     await settleFromCallback(c.req.valid("param").token, parsed, log);

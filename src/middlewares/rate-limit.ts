@@ -1,16 +1,13 @@
-import type { Context } from "hono";
 import type { Redis } from "ioredis";
 import type { RateLimiterRes } from "rate-limiter-flexible";
 
-import { getConnInfo } from "@hono/node-server/conninfo";
 import { createMiddleware } from "hono/factory";
 import { RateLimiterRedis } from "rate-limiter-flexible";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { AppBindings } from "@/lib/types";
 
-import env from "@/env";
-import { resolveClientIp } from "@/lib/client-ip";
+import { callerIp } from "@/lib/client-ip";
 import { redis } from "@/lib/redis";
 
 /**
@@ -43,38 +40,6 @@ function isRateLimiterRes(err: unknown): err is RateLimiterRes {
   return typeof err === "object" && err !== null && "msBeforeNext" in err;
 }
 
-/**
- * Identifies an unauthenticated caller.
- *
- * Falls back to a shared bucket only when no address can be determined at
- * all, which should not happen over TCP. Sharing is deliberate: an
- * unidentifiable caller being limited alongside others is safer than not
- * being limited.
- */
-/** Parsed once: the allowlist cannot change without a restart. */
-const trustedProxies = new Set(
-  env.TRUSTED_PROXY_IPS?.split(",").map(ip => ip.trim()).filter(Boolean) ?? [],
-);
-
-function anonymousKey(c: Context<AppBindings>): string {
-  let socketAddress: string | undefined;
-  try {
-    socketAddress = getConnInfo(c).remote.address;
-  }
-  catch {
-    // No socket behind this request — e.g. app.request() in tests.
-  }
-
-  return resolveClientIp(
-    {
-      socketAddress,
-      xForwardedFor: c.req.header("x-forwarded-for"),
-    },
-    env.TRUST_PROXY_HOPS,
-    trustedProxies,
-  ) ?? "unknown";
-}
-
 export function rateLimit(options: RateLimitOptions) {
   const limiter = new RateLimiterRedis({
     storeClient: options.client ?? redis,
@@ -91,7 +56,11 @@ export function rateLimit(options: RateLimitOptions) {
     // the socket, not from a header the client writes. Taking X-Forwarded-For
     // at face value would let anyone rotate it for a fresh counter per
     // request, which is no rate limiting at all.
-    const key = c.var.user?.id ?? anonymousKey(c);
+    //
+    // A shared bucket only when no address can be determined, which should not
+    // happen over TCP: limiting an unidentifiable caller alongside others is
+    // safer than not limiting them.
+    const key = c.var.user?.id ?? callerIp(c) ?? "unknown";
 
     try {
       await limiter.consume(key);

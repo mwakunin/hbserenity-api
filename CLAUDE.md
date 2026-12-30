@@ -218,7 +218,9 @@ Non-default dev ports are deliberate: another project on this machine binds
 
 - **The M-Pesa callback is unauthenticated — treat it as a hint, never as
   proof.** Safaricom does not sign callbacks, so the endpoint:
-  1. optionally checks the source IP (`MPESA_CALLBACK_ALLOWED_IPS`);
+  1. optionally checks the source IP (`MPESA_CALLBACK_ALLOWED_IPS`), resolved as
+     for rate limiting. This and a body that is not JSON are dealt with in
+     `middlewares/safaricom.ts`, in front of both callbacks;
   2. ignores unknown `checkoutRequestId`s and already-settled payments, so a
      replay cannot re-confirm anything;
   3. rejects any callback whose amount differs from the booking total;

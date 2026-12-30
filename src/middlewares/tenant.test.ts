@@ -239,7 +239,9 @@ describe("the request's transaction", () => {
       afterCommit(async (asHost) => {
         // The owner connection sees only what was committed.
         later((await db.select().from(amenities)).length);
-        expect((await asHost(t => t.select().from(amenities))).every(a => a.hostId === host.id)).toBe(true);
+        // And this one only this host's, which it could not see as nobody.
+        expect(await asHost(t => t.select().from(amenities)))
+          .toMatchObject([{ hostId: host.id, name: "Probe" }]);
       });
 
       return c.json({ ok: status === 200 }, status);

@@ -12,7 +12,6 @@ import { secretEquals } from "@/lib/crypto";
 import { isUniqueViolation } from "@/lib/db-errors";
 import {
   MPESA_ACK as ACK,
-  isAllowedCallbackIp,
   MpesaError,
   parseCallback,
   queryStkStatus,
@@ -383,14 +382,6 @@ export const callback: AppRouteHandler<CallbackRoute> = async (c) => {
   // Safaricom does not sign callbacks, so nothing here is trusted. Every exit
   // below still returns ACK: a non-200 just makes Safaricom retry, and a
   // forged request should learn nothing from the response either way.
-  const ip = c.req.header("x-forwarded-for")?.split(",")[0].trim()
-    ?? c.req.header("x-real-ip");
-
-  if (!isAllowedCallbackIp(ip)) {
-    log.warn({ ip }, "M-Pesa callback from a non-allowlisted address; ignored");
-    return c.json(ACK, HttpStatusCodes.OK);
-  }
-
   const parsed = parseCallback(c.req.valid("json"));
   if (!parsed) {
     log.warn("M-Pesa callback could not be parsed; ignored");

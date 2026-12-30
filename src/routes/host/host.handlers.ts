@@ -189,7 +189,13 @@ export const createLogoUpload: TenantRouteHandler<CreateLogoUploadRoute> = async
   );
 };
 
-/** Sets or clears the logo, then deletes the file it replaces. */
+/**
+ * Sets or clears the logo, then deletes the file it replaces.
+ *
+ * Two saves may cross, because each is of a file uploaded for it. Only sending a
+ * former logo's id again, just as it is deleted, would leave one that is gone:
+ * the console never does that, and uploading another puts it right.
+ */
 async function replaceLogo(
   c: Pick<Parameters<HostRouteHandler<SaveLogoRoute>>[0], "var">,
   logo: { logoUrl: string; logoFileId: string } | { logoUrl: null; logoFileId: null },

@@ -195,6 +195,10 @@ is also reachable directly, either bind it so it isn't, or list the balancer
 in `TRUSTED_PROXY_IPS` — otherwise someone can connect straight to it and
 supply their own forwarding chain.
 
+`MPESA_CALLBACK_ALLOWED_IPS`, if you use it, is checked against the same address.
+Behind a proxy with `TRUST_PROXY_HOPS` left at 0, every payment result would seem
+to come from the proxy and be ignored.
+
 If Redis is unreachable the limiter fails open and logs — a cache outage
 should not be a total outage. `POST /mpesa/callback/{token}` and `GET /health` are
 exempt.
