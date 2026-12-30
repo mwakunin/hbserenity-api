@@ -24,13 +24,7 @@ const unscopedRoutes = [
   paymentCallback,
 ] as const;
 
-/**
- * Routes that act for the host the request is addressed to.
- *
- * The cast is a limit of Hono's types: `app.route()` wants a sub-app whose
- * variables are no more than the parent's, and having more is the point of
- * these. Inside each router the strict types still hold.
- */
+/** Routes that act for the host the request is addressed to. */
 const hostRoutes = [
   properties,
   bookings,
@@ -43,12 +37,17 @@ const hostRoutes = [
   amenities,
   admin,
   adminInSteps,
-] as unknown as readonly AppOpenAPI[];
+] as const;
 
-[...unscopedRoutes, ...hostRoutes].forEach((route) => {
+/*
+ * The cast is a limit of Hono's types: `app.route()` wants a sub-app whose
+ * variables are no more than the parent's, and having more is the point of the
+ * host's. Inside each router, and in `AppType`, the strict types still hold.
+ */
+[...unscopedRoutes, ...hostRoutes as unknown as readonly AppOpenAPI[]].forEach((route) => {
   app.route("/", route);
 });
 
-export type AppType = typeof unscopedRoutes[number];
+export type AppType = typeof unscopedRoutes[number] | typeof hostRoutes[number];
 
 export default app;
