@@ -2,9 +2,9 @@ import { eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import db, { appDb, appPool, authPool, pool } from "@/db";
-import { amenities, bookings, hostAddresses, hosts, memberships, payments, properties, propertyAmenities, propertyImages, refunds, reviews, subscriptionPayments, TENANT_TABLES } from "@/db/schema";
+import { amenities, bookings, hostAddresses, hosts, memberships, payments, properties, propertyAmenities, propertyBlackouts, propertyImages, propertyRateOverrides, refunds, reviews, subscriptionPayments, TENANT_TABLES } from "@/db/schema";
 import { isCheckViolation, isForeignKeyViolation, isUniqueViolation, pgConstraintName, pgErrorCode } from "@/lib/db-errors";
-import { dayFromNow, makeHost, makeProperty, nextEmail, nextPhone, resetDb, scopeOf, signIn, signUpWithEmail, testHost } from "@/test/helpers";
+import { addMembership, dayFromNow, makeHost, makeProperty, nextEmail, nextPhone, resetDb, scopeOf, signIn, signUpWithEmail, testHost } from "@/test/helpers";
 
 /**
  * Row-level security, asserted against the database rather than the app.
@@ -119,13 +119,70 @@ describe("row-level security", () => {
   });
 
   describe("reads", () => {
-    it("returns nothing at all when no host is set", async () => {
-      await makeProperty();
+    /** One row in every table that carries a host, all of them this host's. */
+    async function oneOfEverything(hostId: string) {
+      const person = await signIn(nextPhone());
+      const property = await makeProperty({ hostId });
+      const ofHome = { hostId, propertyId: property.id };
+      const [amenity] = await db.insert(amenities).values({ hostId, name: "Wi-Fi" }).returning();
+      const [booking] = await db.insert(bookings).values({
+        ...ofHome,
+        guestId: person.id,
+        checkIn: dayFromNow(10),
+        checkOut: dayFromNow(12),
+        guestCount: 1,
+        totalAmountCents: 100_000,
+      }).returning();
+      const [payment] = await db.insert(payments).values({
+        hostId,
+        bookingId: booking.id,
+        amountCents: 100_000,
+        phoneNumber: "+254712345678",
+        status: "success",
+      }).returning();
 
-      for (const table of ["hosts", ...TENANT_TABLES]) {
-        const { rows } = await appPool.query(`SELECT 1 FROM "${table}"`);
-        expect(rows, table).toEqual([]);
+      await addMembership(person.id, hostId);
+      await db.insert(propertyAmenities).values({ ...ofHome, amenityId: amenity.id });
+      await db.insert(propertyImages).values({ ...ofHome, url: "https://cdn.test/a.jpg", fileId: "a" });
+      await db.insert(propertyBlackouts).values({ ...ofHome, startDate: dayFromNow(30), endDate: dayFromNow(32) });
+      await db.insert(propertyRateOverrides).values({
+        ...ofHome,
+        startDate: dayFromNow(40),
+        endDate: dayFromNow(42),
+        pricePerNightCents: 900_000,
+      });
+      await db.insert(refunds).values({
+        hostId,
+        paymentId: payment.id,
+        amountCents: 100_000,
+        mpesaReference: "SDJ4H2K1LM",
+        reason: "Guest cancelled",
+        issuedBy: person.id,
+      });
+      await db.insert(reviews).values({ ...ofHome, bookingId: booking.id, guestId: person.id, rating: 5 });
+      await db.insert(subscriptionPayments).values({
+        hostId,
+        phoneNumber: "+254712345678",
+        months: 1,
+        amountCents: 150_000,
+        callbackToken: "theirs",
+      });
+    }
+
+    it("shows every table's rows to their host, and to nobody else", async () => {
+      // Not testHost: they are the one who must see nothing here.
+      const other = await makeHost();
+      await oneOfEverything(other.id);
+
+      for (const table of TENANT_TABLES) {
+        const rowsOf = sql`SELECT 1 FROM ${sql.identifier(table)} WHERE host_id = ${other.id}`;
+
+        // Without this an empty table would pass, whatever its policy says.
+        expect((await scopeOf(other).asHost(tx => tx.execute(rowsOf))).rows, `${table}, to its host`).toHaveLength(1);
+        expect((await scopeOf().asHost(tx => tx.execute(rowsOf))).rows, `${table}, to another host`).toEqual([]);
+        expect((await appDb.execute(rowsOf)).rows, `${table}, with no host set`).toEqual([]);
       }
+      expect(await appDb.select({ id: hosts.id }).from(hosts), "hosts, with no host set").toEqual([]);
     });
 
     it("treats an empty setting as no host, not as an error", async () => {

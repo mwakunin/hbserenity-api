@@ -171,16 +171,20 @@ export async function startSubscriptionPayment(
     if (age < PROMPT_LIVE_MS)
       return "prompt_live";
 
-    const outcome = await settleAttempt(open, log);
-    if (outcome === "paid")
-      return "already_paid";
-
-    if (outcome === "unresolved") {
+    if (await settleAttempt(open, log) === "unresolved") {
       if (age < PROMPT_GONE_MS)
         return "prompt_live";
       // Not `failed`: if it was paid after all, its result still counts.
       await settle(open.id, { status: "timeout", resultDesc: "No answer from Safaricom" });
     }
+
+    // Read again, not taken from the answer above: its own result may have
+    // arrived while we were asking, and been settled as paid by the callback.
+    const [last] = await db.select({ status: subscriptionPayments.status })
+      .from(subscriptionPayments)
+      .where(eq(subscriptionPayments.id, open.id));
+    if (last.status === "success")
+      return "already_paid";
   }
 
   let paymentId: string;
