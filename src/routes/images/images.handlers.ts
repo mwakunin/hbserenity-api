@@ -13,6 +13,7 @@ import {
   getFile,
   imagekitEnabled,
   isInHostFolder,
+  isInLogoFolder,
   isOwnCdnUrl,
   uploadAuth,
 } from "@/lib/imagekit";
@@ -138,7 +139,10 @@ export const attach: HostRouteHandler<AttachRoute> = async (c) => {
   // here deletes its file. So a file from outside this host's folder is
   // refused, or attaching somebody else's would be a way to destroy it. The
   // answer is the same as for an id that does not exist.
-  if (!isInHostFolder(remote, host.id))
+  //
+  // Nor is this host's own logo a photo: replacing the logo deletes its file,
+  // and would take it from the listing.
+  if (!isInHostFolder(remote, host.id) || isInLogoFolder(remote, host.id))
     return invalidUrl(c, "ImageKit has no file with that fileId", "fileId");
 
   // Compared by path: ImageKit's own url is the authority, and a query string

@@ -250,6 +250,16 @@ describe("property images", () => {
       expect(res.status).toBe(422);
     });
 
+    // Replacing a logo deletes its file, and so does removing a photo. One file
+    // used as both would be lost to the other.
+    it("422s this host's own logo", async () => {
+      mockImageKit(undefined, `/hosts/${testHost.id}/site`);
+
+      const res = await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
+      expect(res.status).toBe(422);
+      expect(await db.select().from(propertyImages)).toHaveLength(0);
+    });
+
     it("409s the same upload submitted twice", async () => {
       await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
       const again = await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
