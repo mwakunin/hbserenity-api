@@ -10,7 +10,7 @@ import { addDays, todayInBusinessZone } from "@/lib/dates";
 import { sentEmails } from "@/lib/email";
 import { resetTokenCache } from "@/lib/mpesa";
 import { sendBillingNotices, sweepSubscriptionPayments } from "@/lib/subscriptions";
-import { addMembership, app, dayFromNow, makeProperty, nextEmail, nextPhone, resetDb, resetRateLimits, signIn, signUpWithEmail, testHost } from "@/test/helpers";
+import { addMembership, app, backendPid, dayFromNow, makeProperty, nextEmail, nextPhone, resetDb, resetRateLimits, signIn, signUpWithEmail, testHost, waitForBlockedBackend } from "@/test/helpers";
 
 const log = { info: () => {}, warn: () => {}, error: () => {} };
 const TODAY = todayInBusinessZone();
@@ -398,6 +398,41 @@ describe("what a host pays us", () => {
       expect((await theHost()).paidUntil).toBe(renewedUntil(TODAY, 1));
 
       expect(await sweepSubscriptionPayments(log)).toEqual({ examined: 0, paid: 0 });
+    });
+
+    it("counts a payment once when its result arrives while the sweep asks about it", async () => {
+      await given({ paidUntil: TODAY });
+      await pay();
+      await age(4);
+      whileAsking = () => callback();
+
+      expect(await sweepSubscriptionPayments(log)).toEqual({ examined: 1, paid: 0 });
+      expect((await theHost()).paidUntil).toBe(renewedUntil(TODAY, 1));
+    });
+
+    it("adds the months of two payments when it settles one as the other's result arrives", async () => {
+      await given({ paidUntil: TODAY });
+      await pay();
+      await age(6);
+      verdict = 1001;
+      await pay();
+      expect((await thePayments()).map(p => p.status)).toEqual(["timeout", "pending"]);
+      verdict = 0;
+
+      // Both reach the host's row before either has it, so each would read the
+      // same last paid day if nothing made one wait for the other.
+      let settling: Promise<unknown> | undefined;
+      await db.transaction(async (tx) => {
+        await tx.select({ id: hosts.id }).from(hosts).where(eq(hosts.id, testHost.id)).for("update");
+        const holder = await backendPid(tx);
+        settling = Promise.all([sweepSubscriptionPayments(log), callback(pushes[1])]);
+
+        expect(await waitForBlockedBackend(holder, 2)).toBe(true);
+      });
+      await settling;
+
+      expect((await thePayments()).map(p => p.status)).toEqual(["success", "success"]);
+      expect((await theHost()).paidUntil).toBe(renewedUntil(renewedUntil(TODAY, 1), 1));
     });
 
     it("frees one that never got an id, so that the host can try again", async () => {

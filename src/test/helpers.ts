@@ -296,7 +296,8 @@ export async function backendPid(
 }
 
 /**
- * Waits until Postgres reports a backend blocked on a lock.
+ * Waits until Postgres reports a backend blocked on a lock, or `waiters` of
+ * them: a second one queues behind the first, and counts as well.
  *
  * A fixed sleep only guesses that contention happened and passes whenever the
  * timer is generous; this asks the database directly. The window sits under
@@ -305,9 +306,9 @@ export async function backendPid(
  */
 export async function waitForBlockedBackend(
   holderPid: number,
-  timeoutMs = 2500,
+  waiters = 1,
 ): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + 2500;
 
   while (Date.now() < deadline) {
     // Only waiters blocked by *this* holder count. Any active backend waiting
@@ -315,12 +316,17 @@ export async function waitForBlockedBackend(
     // session, a leftover connection — and the test would pass without the
     // contention it claims to observe.
     const { rows } = await pool.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM pg_stat_activity
-       WHERE wait_event_type = 'Lock' AND state = 'active'
-         AND $1 = ANY(pg_blocking_pids(pid))`,
+      `WITH RECURSIVE blocked AS (
+         SELECT $1::int AS pid
+         UNION
+         SELECT waiting.pid FROM pg_stat_activity waiting
+         JOIN blocked ON blocked.pid = ANY(pg_blocking_pids(waiting.pid))
+         WHERE waiting.wait_event_type = 'Lock' AND waiting.state = 'active'
+       )
+       SELECT count(*)::int - 1 AS n FROM blocked`,
       [holderPid],
     );
-    if (rows[0].n > 0)
+    if (rows[0].n >= waiters)
       return true;
 
     await new Promise(resolve => setTimeout(resolve, 20));
