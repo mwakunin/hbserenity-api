@@ -3,11 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db from "@/db";
 import { bookings, payments } from "@/db/schema";
 import { resetTokenCache } from "@/lib/mpesa";
-import { dayFromNow, makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -71,7 +70,7 @@ function failureCallback(checkoutRequestId: string, code = 1032) {
 }
 
 function postCallback(payload: unknown) {
-  return app.request("/mpesa/callback", {
+  return app.request(`/mpesa/callback/${testHost.mpesaCallbackToken}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
@@ -90,7 +89,7 @@ describe("payments routes", () => {
 
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
 
     // 3 nights x 850,000c + 150,000c cleaning = 2,700,000c = KES 27,000
     const res = await app.request("/bookings", {
@@ -464,7 +463,7 @@ describe("payments routes", () => {
       ["a number", 42],
       ["a boolean", true],
     ])("acknowledges %s instead of 422ing", async (_label, body) => {
-      const res = await app.request("/mpesa/callback", {
+      const res = await app.request(`/mpesa/callback/${testHost.mpesaCallbackToken}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),

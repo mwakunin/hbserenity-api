@@ -2,15 +2,15 @@ import { asc, avg, count, desc, eq } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { TenantRouteHandler } from "@/lib/types";
 
-import db from "@/db";
 import { bookings, properties, reviews, user } from "@/db/schema";
 import { isUniqueViolation } from "@/lib/db-errors";
 
 import type { CreateRoute, ListForPropertyRoute } from "./reviews.routes";
 
-export const create: AppRouteHandler<CreateRoute> = async (c) => {
+export const create: TenantRouteHandler<CreateRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const { rating, comment } = c.req.valid("json");
   const caller = c.var.user!;
@@ -42,6 +42,7 @@ export const create: AppRouteHandler<CreateRoute> = async (c) => {
 
   try {
     const [review] = await db.insert(reviews).values({
+      hostId: c.var.host.id,
       bookingId: booking.id,
       // Both derived from the booking, never from the request — otherwise a
       // review could be attached to a property the guest never stayed at.
@@ -66,7 +67,8 @@ export const create: AppRouteHandler<CreateRoute> = async (c) => {
   }
 };
 
-export const listForProperty: AppRouteHandler<ListForPropertyRoute> = async (c) => {
+export const listForProperty: TenantRouteHandler<ListForPropertyRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const { page, limit } = c.req.valid("query");
 
@@ -83,31 +85,29 @@ export const listForProperty: AppRouteHandler<ListForPropertyRoute> = async (c) 
 
   const where = eq(reviews.propertyId, id);
 
-  const [rows, [totals]] = await Promise.all([
-    db.select({
-      id: reviews.id,
-      propertyId: reviews.propertyId,
-      rating: reviews.rating,
-      comment: reviews.comment,
-      // The reviewer's display name only — never their id or contact details.
-      guestName: user.name,
-      createdAt: reviews.createdAt,
-    })
-      .from(reviews)
-      .innerJoin(user, eq(user.id, reviews.guestId))
-      .where(where)
-      // Unique tiebreaker, or a page boundary falling between two reviews
-      // with the same timestamp can repeat or drop one.
-      .orderBy(desc(reviews.createdAt), asc(reviews.id))
-      .limit(limit)
-      .offset((page - 1) * limit),
+  const rows = await db.select({
+    id: reviews.id,
+    propertyId: reviews.propertyId,
+    rating: reviews.rating,
+    comment: reviews.comment,
+    // The reviewer's display name only — never their id or contact details.
+    guestName: user.name,
+    createdAt: reviews.createdAt,
+  })
+    .from(reviews)
+    .innerJoin(user, eq(user.id, reviews.guestId))
+    .where(where)
+    // Unique tiebreaker, or a page boundary falling between two reviews
+    // with the same timestamp can repeat or drop one.
+    .orderBy(desc(reviews.createdAt), asc(reviews.id))
+    .limit(limit)
+    .offset((page - 1) * limit);
 
-    // Computed over every review, not the page — an average of one page would
-    // be misleading.
-    db.select({ total: count(), average: avg(reviews.rating) })
-      .from(reviews)
-      .where(where),
-  ]);
+  // Computed over every review, not the page — an average of one page would
+  // be misleading.
+  const [totals] = await db.select({ total: count(), average: avg(reviews.rating) })
+    .from(reviews)
+    .where(where);
 
   return c.json({
     data: rows,

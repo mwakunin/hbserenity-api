@@ -11,6 +11,7 @@ import {
 } from "@/lib/constants";
 import { requireAuth } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { withTenant } from "@/middlewares/tenant";
 
 import {
   createReviewSchema,
@@ -31,7 +32,7 @@ export const create = createRoute({
     + "finished — a booking reaches 'completed' after its check-out date. "
     + "Tying reviews to a booking rather than a property is what stops anyone "
     + "reviewing somewhere they never stayed.",
-  middleware: [requireAuth, rateLimits.write()],
+  middleware: [requireAuth, rateLimits.write(), withTenant],
   request: {
     params: IdUUIDParamsSchema,
     body: jsonContentRequired(createReviewSchema, "The review"),
@@ -63,7 +64,7 @@ export const listForProperty = createRoute({
   description:
     "Public, newest first, with the average rating across all of them — not "
     + "just the page returned.",
-  middleware: [rateLimits.read()],
+  middleware: [rateLimits.read(), withTenant],
   request: {
     params: IdUUIDParamsSchema,
     query: listReviewsQuerySchema,

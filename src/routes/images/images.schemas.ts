@@ -8,19 +8,28 @@ export const selectImageSchema = toZodV4SchemaTyped(
   createSelectSchema(propertyImages),
 );
 
+/** The name of the file about to be uploaded, which becomes part of its url. */
+export const uploadAuthRequestSchema = z.object({
+  fileName: z.string().trim().min(1).max(200).openapi({ example: "sitting-room.jpg" }),
+});
+
 /**
  * What the client needs to upload straight to ImageKit.
  *
- * The signature authorises an upload into this account, so it is admin-only
- * and short-lived. It is not a URL the browser can be pointed at — the client
- * posts it to ImageKit's own upload endpoint along with the file.
+ * It posts a form to `uploadUrl` holding every one of `fields` plus the file.
+ * The token signs those fields, so changing one — the folder above all — or
+ * adding another makes ImageKit refuse the upload.
  */
 export const uploadAuthResponseSchema = z.object({
-  token: z.string().openapi({ example: "8f3a1e4c-1c2b-4c9a-9b7e-0d5b6a2f1c33" }),
+  uploadUrl: z.string().openapi({ example: "https://upload.imagekit.io/api/v2/files/upload" }),
+  fields: z.object({
+    fileName: z.string().openapi({ example: "sitting-room.jpg" }),
+    folder: z.string().openapi({ example: "/hosts/2f1c…/9b7e…" }),
+    useUniqueFileName: z.string().openapi({ example: "true" }),
+    overwriteFile: z.string().openapi({ example: "false" }),
+    token: z.string().openapi({ example: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9…" }),
+  }),
   expire: z.number().int().openapi({ example: 1_775_000_000 }),
-  signature: z.string().openapi({ example: "0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f90" }),
-  publicKey: z.string().openapi({ example: "public_aBcDeF123456" }),
-  urlEndpoint: z.string().openapi({ example: "https://ik.imagekit.io/hbserenity" }),
 });
 
 /**

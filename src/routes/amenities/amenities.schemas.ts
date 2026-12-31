@@ -4,12 +4,14 @@ import { createInsertSchema, createSelectSchema } from "drizzle-zod";
 import { amenities } from "@/db/schema";
 import { toZodV4SchemaTyped } from "@/lib/zod-utils";
 
-export const selectAmenitySchema = toZodV4SchemaTyped(createSelectSchema(amenities));
+export const selectAmenitySchema = toZodV4SchemaTyped(
+  createSelectSchema(amenities).omit({ hostId: true }),
+);
 
 /**
  * A new entry in the catalogue.
  *
- * `name` is UNIQUE in the database, which is what stops "Wi-Fi" and "Wi-Fi"
+ * `name` is unique per host in the database, which is what stops "Wi-Fi" and "Wi-Fi"
  * becoming two pickable things. Trimming here matters for the same reason: a
  * trailing space would slip past the constraint and produce a duplicate the
  * host cannot tell apart.
@@ -21,7 +23,7 @@ export const insertAmenitySchema = toZodV4SchemaTyped(
   createInsertSchema(amenities, {
     name: field => field.trim().min(1).max(60),
     icon: field => field.trim().min(1).max(60),
-  }).omit({ id: true }),
+  }).omit({ id: true, hostId: true }),
 );
 
 export const listAmenitiesResponseSchema = z.object({

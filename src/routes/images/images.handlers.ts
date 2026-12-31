@@ -2,12 +2,19 @@ import { and, asc, eq, ne } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { AppDb } from "@/db";
+import type { HostRouteHandler, TenantRouteHandler } from "@/lib/types";
 
-import db from "@/db";
 import { properties, propertyImages } from "@/db/schema";
 import { isUniqueViolation } from "@/lib/db-errors";
-import { deleteFile, getFile, imagekitEnabled, isOwnCdnUrl, uploadAuth } from "@/lib/imagekit";
+import {
+  deleteFile,
+  getFile,
+  imagekitEnabled,
+  isInHostFolder,
+  isOwnCdnUrl,
+  uploadAuth,
+} from "@/lib/imagekit";
 
 import type {
   AttachRoute,
@@ -21,7 +28,7 @@ const NOT_CONFIGURED = {
   message: "Image hosting is not configured on this deployment",
 } as const;
 
-async function propertyExists(id: string): Promise<boolean> {
+async function propertyExists(db: AppDb, id: string): Promise<boolean> {
   const [row] = await db.select({ id: properties.id })
     .from(properties)
     .where(eq(properties.id, id));
@@ -29,27 +36,32 @@ async function propertyExists(id: string): Promise<boolean> {
   return Boolean(row);
 }
 
-export const createUploadAuth: AppRouteHandler<CreateUploadAuthRoute> = async (c) => {
+export const createUploadAuth: TenantRouteHandler<CreateUploadAuthRoute> = async (c) => {
+  const { db, host } = c.var;
   const { id } = c.req.valid("param");
+  const { fileName } = c.req.valid("json");
 
   if (!imagekitEnabled)
     return c.json(NOT_CONFIGURED, HttpStatusCodes.CONFLICT);
 
   // Checked before signing, so a signature is never handed out for a listing
   // that does not exist.
-  if (!await propertyExists(id)) {
+  if (!await propertyExists(db, id)) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,
     );
   }
 
-  return c.json(uploadAuth(), HttpStatusCodes.OK);
+  return c.json(
+    uploadAuth({ hostId: host.id, folder: id, fileName }),
+    HttpStatusCodes.OK,
+  );
 };
 
 /** The 422 shape Zod produces, so a client sees one error format. */
 function invalidUrl(
-  c: Parameters<AppRouteHandler<AttachRoute>>[0],
+  c: Parameters<HostRouteHandler<AttachRoute>>[0],
   message: string,
   path = "url",
 ) {
@@ -75,14 +87,15 @@ function pathOf(url: string): string | null {
   }
 }
 
-export const attach: AppRouteHandler<AttachRoute> = async (c) => {
+export const attach: HostRouteHandler<AttachRoute> = async (c) => {
+  const { asHost, host } = c.var;
   const { id } = c.req.valid("param");
   const { url, fileId, order, isCover } = c.req.valid("json");
 
   if (!imagekitEnabled)
     return c.json(NOT_CONFIGURED, HttpStatusCodes.CONFLICT);
 
-  if (!await propertyExists(id)) {
+  if (!await asHost(tx => propertyExists(tx, id))) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,
@@ -120,13 +133,20 @@ export const attach: AppRouteHandler<AttachRoute> = async (c) => {
   if (!isOwnCdnUrl(remote.url))
     return invalidUrl(c, "That file is not on this deployment's ImageKit endpoint", "fileId");
 
+  // Every host's photos are in the one ImageKit account, and removing a photo
+  // here deletes its file. So a file from outside this host's folder is
+  // refused, or attaching somebody else's would be a way to destroy it. The
+  // answer is the same as for an id that does not exist.
+  if (!isInHostFolder(remote, host.id))
+    return invalidUrl(c, "ImageKit has no file with that fileId", "fileId");
+
   // Compared by path: ImageKit's own url is the authority, and a query string
   // or transformation on the submitted one is not a mismatch.
   if (pathOf(remote.url) !== pathOf(url))
     return invalidUrl(c, "The url does not belong to that fileId");
 
   try {
-    const created = await db.transaction(async (tx) => {
+    const created = await asHost(async (tx) => {
       // One cover per property. Cleared first so the partial unique index sees
       // a single candidate; two concurrent requests still cannot both win,
       // which is what the index is for.
@@ -137,6 +157,7 @@ export const attach: AppRouteHandler<AttachRoute> = async (c) => {
       }
 
       const [row] = await tx.insert(propertyImages).values({
+        hostId: host.id,
         propertyId: id,
         // ImageKit's own url, so the stored address and the stored handle are
         // guaranteed to describe the same file.
@@ -164,10 +185,11 @@ export const attach: AppRouteHandler<AttachRoute> = async (c) => {
   }
 };
 
-export const listForProperty: AppRouteHandler<ListForPropertyRoute> = async (c) => {
+export const listForProperty: TenantRouteHandler<ListForPropertyRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
 
-  if (!await propertyExists(id)) {
+  if (!await propertyExists(db, id)) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,
@@ -182,7 +204,7 @@ export const listForProperty: AppRouteHandler<ListForPropertyRoute> = async (c) 
   return c.json({ data }, HttpStatusCodes.OK);
 };
 
-export const patch: AppRouteHandler<PatchRoute> = async (c) => {
+export const patch: TenantRouteHandler<PatchRoute> = async (c) => {
   const { id } = c.req.valid("param");
   const body = c.req.valid("json");
 
@@ -203,11 +225,11 @@ export const patch: AppRouteHandler<PatchRoute> = async (c) => {
 };
 
 async function setImage(
-  c: Parameters<AppRouteHandler<PatchRoute>>[0],
+  c: Parameters<TenantRouteHandler<PatchRoute>>[0],
   id: string,
   body: { order?: number; isCover?: boolean },
 ) {
-  const updated = await db.transaction(async (tx) => {
+  const updated = await c.var.db.transaction(async (tx) => {
     const [existing] = await tx.select({ propertyId: propertyImages.propertyId })
       .from(propertyImages)
       .where(eq(propertyImages.id, id));
@@ -244,12 +266,13 @@ async function setImage(
   return c.json(updated, HttpStatusCodes.OK);
 };
 
-export const remove: AppRouteHandler<RemoveRoute> = async (c) => {
+export const remove: HostRouteHandler<RemoveRoute> = async (c) => {
+  const { asHost } = c.var;
   const { id } = c.req.valid("param");
 
-  const [image] = await db.select()
+  const [image] = await asHost(tx => tx.select()
     .from(propertyImages)
-    .where(eq(propertyImages.id, id));
+    .where(eq(propertyImages.id, id)));
 
   if (!image) {
     return c.json(
@@ -276,7 +299,7 @@ export const remove: AppRouteHandler<RemoveRoute> = async (c) => {
     );
   }
 
-  await db.delete(propertyImages).where(eq(propertyImages.id, id));
+  await asHost(tx => tx.delete(propertyImages).where(eq(propertyImages.id, id)));
 
   return c.body(null, HttpStatusCodes.NO_CONTENT);
 };

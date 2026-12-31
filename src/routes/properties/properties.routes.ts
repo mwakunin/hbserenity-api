@@ -4,8 +4,9 @@ import { jsonContent, jsonContentRequired } from "stoker/openapi/helpers";
 import { createErrorSchema, IdUUIDParamsSchema } from "stoker/openapi/schemas";
 
 import { forbiddenSchema, notFoundSchema, tooManyRequestsSchema, unauthorizedSchema } from "@/lib/constants";
-import { requireAuth, requireRole } from "@/middlewares/auth";
+import { requireAuth, requireMembershipRole } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { withTenant } from "@/middlewares/tenant";
 
 import {
   insertPropertySchema,
@@ -23,7 +24,7 @@ const tags = ["Properties"];
  * than a shared array so each route gets its own mutable instance — Hono's
  * `middleware` field rejects a readonly tuple.
  */
-const adminOnly = () => [requireAuth, requireRole("admin"), rateLimits.write()];
+const adminOnly = () => [requireAuth, rateLimits.write(), withTenant, requireMembershipRole("admin")];
 
 export const list = createRoute({
   path: "/properties",
@@ -48,7 +49,7 @@ export const list = createRoute({
     + "price orderings use the base nightly rate, not what a particular stay "
     + "would cost — a seasonal override or a weekend rate can make a cheaper "
     + "listing dearer for given dates.",
-  middleware: [rateLimits.read()],
+  middleware: [rateLimits.read(), withTenant],
   request: {
     query: listPropertiesQuerySchema,
   },
@@ -73,7 +74,7 @@ export const getOne = createRoute({
   method: "get",
   tags,
   summary: "Get one listing with its images and amenities",
-  middleware: [rateLimits.read()],
+  middleware: [rateLimits.read(), withTenant],
   request: {
     params: IdUUIDParamsSchema,
   },

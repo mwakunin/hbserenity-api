@@ -46,6 +46,27 @@ export function todayInBusinessZone(): string {
   return `${value("year")}-${value("month")}-${value("day")}`;
 }
 
+/** The day `count` days after `day`, or before it when negative. */
+export function addDays(day: string, count: number): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + count);
+  return date.toISOString().slice(0, 10);
+}
+
+/**
+ * The same day of the month, `count` months later.
+ *
+ * A month without that day gives its last one: a month from 31 January is the
+ * end of February, where `setUTCMonth` alone would answer 3 March.
+ */
+export function addMonths(day: string, count: number): string {
+  const [year, month, date] = day.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(year, month + count, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month - 1 + count, Math.min(date, lastDay)))
+    .toISOString()
+    .slice(0, 10);
+}
+
 /**
  * The instant a calendar day begins in the business zone.
  *

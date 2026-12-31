@@ -3,8 +3,8 @@ import { Resend } from "resend";
 import env from "@/env";
 
 /**
- * Transactional email. Only verification mail is sent today — booking
- * confirmations and receipts are not built yet.
+ * Transactional email: address verification, and what guests are told about a
+ * booking (lib/notifications.ts).
  */
 
 /** Both halves are required together, so one check covers the feature. */
@@ -28,7 +28,15 @@ export const emailDeliverable = emailEnabled || env.NODE_ENV === "test";
 const client = env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
 
 /** Test seam: mail captured instead of sent when NODE_ENV=test. */
-export const sentEmails: Array<{ to: string; subject: string; body: string }> = [];
+export const sentEmails: Email[] = [];
+
+export interface Email {
+  to: string;
+  subject: string;
+  body: string;
+  /** The host's own address. All mail is sent from ours, so a reply needs it. */
+  replyTo?: string;
+}
 
 export class EmailError extends Error {
   constructor(message: string, readonly cause?: unknown) {
@@ -37,11 +45,7 @@ export class EmailError extends Error {
   }
 }
 
-export async function sendEmail(input: {
-  to: string;
-  subject: string;
-  body: string;
-}): Promise<void> {
+export async function sendEmail(input: Email): Promise<void> {
   if (env.NODE_ENV === "test") {
     sentEmails.push(input);
     return;
@@ -58,6 +62,7 @@ export async function sendEmail(input: {
     to: input.to,
     subject: input.subject,
     text: input.body,
+    replyTo: input.replyTo,
   });
 
   if (error)

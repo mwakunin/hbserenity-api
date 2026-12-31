@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import app from "@/app";
 import db from "@/db";
 import { bookings, propertyImages } from "@/db/schema";
-import { dayFromNow, makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
 
 function validPropertyBody(overrides: Record<string, unknown> = {}) {
   return {
@@ -55,9 +54,8 @@ describe("properties routes", () => {
     });
 
     it("rejects a guest patching a property with 403", async () => {
-      const admin = await signIn(nextPhone(), "admin");
       const guest = await signIn(nextPhone());
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       const res = await app.request(`/properties/${property.id}`, {
         method: "PATCH",
@@ -68,9 +66,8 @@ describe("properties routes", () => {
     });
 
     it("rejects a guest deleting a property with 403", async () => {
-      const admin = await signIn(nextPhone(), "admin");
       const guest = await signIn(nextPhone());
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       const res = await app.request(`/properties/${property.id}`, {
         method: "DELETE",
@@ -81,7 +78,7 @@ describe("properties routes", () => {
   });
 
   describe("create validation", () => {
-    it("assigns hostId from the session, ignoring any client-sent value", async () => {
+    it("assigns hostId from the address, ignoring any client-sent value", async () => {
       const admin = await signIn(nextPhone(), "admin");
       const res = await post(
         validPropertyBody({ hostId: "someone-else" }),
@@ -89,7 +86,7 @@ describe("properties routes", () => {
       );
 
       expect(res.status).toBe(201);
-      expect((await res.json()).hostId).toBe(admin.id);
+      expect((await res.json()).hostId).toBe(testHost.id);
     });
 
     it.each([
@@ -245,10 +242,9 @@ describe("properties routes", () => {
     });
 
     it("hides draft and inactive properties from the public list", async () => {
-      const admin = await signIn(nextPhone(), "admin");
-      await makeProperty(admin.id, { title: "Active one", status: "active" });
-      await makeProperty(admin.id, { title: "Draft one", status: "draft" });
-      await makeProperty(admin.id, { title: "Inactive one", status: "inactive" });
+      await makeProperty({ title: "Active one", status: "active" });
+      await makeProperty({ title: "Draft one", status: "draft" });
+      await makeProperty({ title: "Inactive one", status: "inactive" });
 
       const res = await app.request("/properties");
       const { data, meta } = await res.json();
@@ -262,8 +258,8 @@ describe("properties routes", () => {
     // id was the only way back to it.
     it("lets an admin see their own drafts, without changing what a guest sees", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      await makeProperty(admin.id, { title: "Active one", status: "active" });
-      await makeProperty(admin.id, { title: "Draft one", status: "draft" });
+      await makeProperty({ title: "Active one", status: "active" });
+      await makeProperty({ title: "Draft one", status: "draft" });
 
       const asGuest = await (await app.request("/properties")).json();
       expect(asGuest.data.map((p: { title: string }) => p.title)).toEqual(["Active one"]);
@@ -285,10 +281,9 @@ describe("properties routes", () => {
     it.each(["all", "draft", "inactive"])(
       "ignores status=%s from a guest rather than honouring it",
       async (status) => {
-        const admin = await signIn(nextPhone(), "admin");
         const guest = await signIn(nextPhone());
-        await makeProperty(admin.id, { title: "Active one", status: "active" });
-        await makeProperty(admin.id, { title: "Draft one", status: "draft" });
+        await makeProperty({ title: "Active one", status: "active" });
+        await makeProperty({ title: "Draft one", status: "draft" });
 
         for (const headers of [undefined, guest.headers]) {
           const res = await app.request(`/properties?status=${status}`, headers ? { headers } : undefined);
@@ -307,8 +302,8 @@ describe("properties routes", () => {
         "marks status=%s no-store, since it cannot be shared with a guest",
         async (status) => {
           const admin = await signIn(nextPhone(), "admin");
-          await makeProperty(admin.id, { title: "Active one", status: "active" });
-          await makeProperty(admin.id, { title: "Draft one", status: "draft" });
+          await makeProperty({ title: "Active one", status: "active" });
+          await makeProperty({ title: "Draft one", status: "draft" });
 
           const url = `/properties?status=${status}`;
 
@@ -332,7 +327,7 @@ describe("properties routes", () => {
         ["an explicit status=active", "?status=active"],
       ])("does not set no-store on %s", async (_label, query) => {
         const admin = await signIn(nextPhone(), "admin");
-        await makeProperty(admin.id, { status: "active" });
+        await makeProperty({ status: "active" });
 
         const asAdmin = await app.request(`/properties${query}`, { headers: admin.headers });
         const asGuest = await app.request(`/properties${query}`);
@@ -346,12 +341,11 @@ describe("properties routes", () => {
     // a request per listing.
     describe("cover image", () => {
       it("carries the cover so a grid needs no request per card", async () => {
-        const admin = await signIn(nextPhone(), "admin");
-        const property = await makeProperty(admin.id);
+        const property = await makeProperty();
 
         await db.insert(propertyImages).values([
-          { propertyId: property.id, url: "https://cdn.test/b.jpg", fileId: "b", order: 1, isCover: false },
-          { propertyId: property.id, url: "https://cdn.test/a.jpg", fileId: "a", order: 2, isCover: true },
+          { hostId: testHost.id, propertyId: property.id, url: "https://cdn.test/b.jpg", fileId: "b", order: 1, isCover: false },
+          { hostId: testHost.id, propertyId: property.id, url: "https://cdn.test/a.jpg", fileId: "a", order: 2, isCover: true },
         ]);
 
         const { data } = await (await app.request("/properties")).json();
@@ -361,12 +355,11 @@ describe("properties routes", () => {
       // A host can upload photos and never pick one. Falling back means the
       // listing still shows a picture rather than looking photoless.
       it("falls back to the lowest order when no cover is set", async () => {
-        const admin = await signIn(nextPhone(), "admin");
-        const property = await makeProperty(admin.id);
+        const property = await makeProperty();
 
         await db.insert(propertyImages).values([
-          { propertyId: property.id, url: "https://cdn.test/second.jpg", fileId: "s", order: 5, isCover: false },
-          { propertyId: property.id, url: "https://cdn.test/first.jpg", fileId: "f", order: 1, isCover: false },
+          { hostId: testHost.id, propertyId: property.id, url: "https://cdn.test/second.jpg", fileId: "s", order: 5, isCover: false },
+          { hostId: testHost.id, propertyId: property.id, url: "https://cdn.test/first.jpg", fileId: "f", order: 1, isCover: false },
         ]);
 
         const { data } = await (await app.request("/properties")).json();
@@ -380,12 +373,12 @@ describe("properties routes", () => {
       // ids here are fixed so the lowest one is NOT the first inserted:
       // without the tiebreaker this returns the other photo.
       it("breaks an order tie on id rather than on scan order", async () => {
-        const admin = await signIn(nextPhone(), "admin");
-        const property = await makeProperty(admin.id);
+        const property = await makeProperty();
 
         await db.insert(propertyImages).values([
           {
             id: "ffffffff-ffff-4fff-bfff-ffffffffffff",
+            hostId: testHost.id,
             propertyId: property.id,
             url: "https://cdn.test/inserted-first.jpg",
             fileId: "tie-high-id",
@@ -394,6 +387,7 @@ describe("properties routes", () => {
           },
           {
             id: "00000000-0000-4000-8000-000000000000",
+            hostId: testHost.id,
             propertyId: property.id,
             url: "https://cdn.test/lowest-id.jpg",
             fileId: "tie-low-id",
@@ -407,8 +401,7 @@ describe("properties routes", () => {
       });
 
       it("is null for a listing with no photos", async () => {
-        const admin = await signIn(nextPhone(), "admin");
-        await makeProperty(admin.id);
+        await makeProperty();
 
         const { data } = await (await app.request("/properties")).json();
         expect(data[0].coverImage).toBeNull();
@@ -417,11 +410,11 @@ describe("properties routes", () => {
       // Only the cover, not the gallery: a host can upload any number of
       // photos, and the size of this response must not depend on that.
       it("carries one image, not the whole gallery", async () => {
-        const admin = await signIn(nextPhone(), "admin");
-        const property = await makeProperty(admin.id);
+        const property = await makeProperty();
 
         await db.insert(propertyImages).values(
           Array.from({ length: 5 }, (_, i) => ({
+            hostId: testHost.id,
             propertyId: property.id,
             url: `https://cdn.test/${i}.jpg`,
             fileId: `f${i}`,
@@ -439,11 +432,11 @@ describe("properties routes", () => {
       // listing, not a join, so a listing with many photos must still be one
       // row in the page.
       it("does not duplicate a listing that has several photos", async () => {
-        const admin = await signIn(nextPhone(), "admin");
-        const property = await makeProperty(admin.id);
+        const property = await makeProperty();
 
         await db.insert(propertyImages).values(
           Array.from({ length: 4 }, (_, i) => ({
+            hostId: testHost.id,
             propertyId: property.id,
             url: `https://cdn.test/${i}.jpg`,
             fileId: `dup${i}`,
@@ -459,8 +452,7 @@ describe("properties routes", () => {
     });
 
     it("404s a draft property for an anonymous visitor", async () => {
-      const admin = await signIn(nextPhone(), "admin");
-      const draft = await makeProperty(admin.id, { status: "draft" });
+      const draft = await makeProperty({ status: "draft" });
 
       const res = await app.request(`/properties/${draft.id}`);
       expect(res.status).toBe(404);
@@ -468,7 +460,7 @@ describe("properties routes", () => {
 
     it("lets an admin fetch their own draft property", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const draft = await makeProperty(admin.id, { status: "draft" });
+      const draft = await makeProperty({ status: "draft" });
 
       const res = await app.request(`/properties/${draft.id}`, {
         headers: admin.headers,
@@ -480,7 +472,7 @@ describe("properties routes", () => {
     // store the admin's copy and replay it to anonymous visitors.
     it("marks a draft response no-store, since visibility depends on the caller", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const draft = await makeProperty(admin.id, { status: "draft" });
+      const draft = await makeProperty({ status: "draft" });
 
       const res = await app.request(`/properties/${draft.id}`, {
         headers: admin.headers,
@@ -491,8 +483,7 @@ describe("properties routes", () => {
     });
 
     it("does not set no-store on a public active listing", async () => {
-      const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id, { status: "active" });
+      const property = await makeProperty({ status: "active" });
 
       const res = await app.request(`/properties/${property.id}`);
       expect(res.headers.get("cache-control")).toBeNull();
@@ -511,8 +502,7 @@ describe("properties routes", () => {
     });
 
     it("returns images and amenities arrays on the detail view", async () => {
-      const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       const res = await app.request(`/properties/${property.id}`);
       const json = await res.json();
@@ -524,8 +514,7 @@ describe("properties routes", () => {
 
   describe("filters and pagination", () => {
     beforeEach(async () => {
-      const admin = await signIn(nextPhone(), "admin");
-      await makeProperty(admin.id, {
+      await makeProperty({
         title: "Diani villa",
         county: "Kwale",
         town: "Diani",
@@ -533,7 +522,7 @@ describe("properties routes", () => {
         pricePerNightCents: 850_000,
         propertyType: "villa",
       });
-      await makeProperty(admin.id, {
+      await makeProperty({
         title: "Nyali flat",
         county: "Mombasa",
         town: "Nyali",
@@ -541,7 +530,7 @@ describe("properties routes", () => {
         pricePerNightCents: 300_000,
         propertyType: "apartment",
       });
-      await makeProperty(admin.id, {
+      await makeProperty({
         title: "Karen cottage",
         county: "Nairobi",
         town: "Karen",
@@ -597,14 +586,13 @@ describe("properties routes", () => {
        * pages come back in insertion order, which is the reverse.
        */
       it("pages tied prices in a stable order", async () => {
-        const admin = await signIn(nextPhone(), "admin");
         const ids = [
           "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
           "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
           "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         ];
         for (const id of ids)
-          await makeProperty(admin.id, { id, title: `Tied ${id[0]}`, pricePerNightCents: 100_000 });
+          await makeProperty({ id, title: `Tied ${id[0]}`, pricePerNightCents: 100_000 });
 
         const paged: string[] = [];
         for (let page = 1; page <= 3; page++) {
@@ -693,7 +681,7 @@ describe("properties routes", () => {
   describe("patch", () => {
     it("updates a single field", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       const res = await app.request(`/properties/${property.id}`, {
         method: "PATCH",
@@ -707,7 +695,7 @@ describe("properties routes", () => {
 
     it("moves updatedAt forward", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       const res = await app.request(`/properties/${property.id}`, {
         method: "PATCH",
@@ -722,7 +710,7 @@ describe("properties routes", () => {
 
     it("422s an empty patch body", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       const res = await app.request(`/properties/${property.id}`, {
         method: "PATCH",
@@ -750,7 +738,7 @@ describe("properties routes", () => {
   describe("delete", () => {
     it("deletes a property with no bookings", async () => {
       const admin = await signIn(nextPhone(), "admin");
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       const res = await app.request(`/properties/${property.id}`, {
         method: "DELETE",
@@ -765,9 +753,10 @@ describe("properties routes", () => {
     it("409s when the property has bookings, preserving history", async () => {
       const admin = await signIn(nextPhone(), "admin");
       const guest = await signIn(nextPhone());
-      const property = await makeProperty(admin.id);
+      const property = await makeProperty();
 
       await db.insert(bookings).values({
+        hostId: testHost.id,
         propertyId: property.id,
         guestId: guest.id,
         checkIn: dayFromNow(10),
@@ -799,6 +788,7 @@ describe("properties routes", () => {
 
     async function hold(propertyId: string, checkIn: string, checkOut: string) {
       await db.insert(bookings).values({
+        hostId: testHost.id,
         propertyId,
         guestId,
         checkIn,
@@ -818,8 +808,8 @@ describe("properties routes", () => {
       const guest = await signIn(nextPhone());
       guestId = guest.id;
       // Kept unbound: it is the listing every search must still return.
-      await makeProperty(admin.id, { title: "Free one" });
-      taken = await makeProperty(admin.id, { title: "Taken one" });
+      await makeProperty({ title: "Free one" });
+      taken = await makeProperty({ title: "Taken one" });
     });
 
     it("hides a listing booked across the requested dates", async () => {
@@ -855,6 +845,7 @@ describe("properties routes", () => {
     // uses, so the browse filter and the constraint cannot disagree.
     it("offers a listing again once its booking is cancelled", async () => {
       await db.insert(bookings).values({
+        hostId: testHost.id,
         propertyId: taken.id,
         guestId,
         checkIn: dayFromNow(10),
@@ -901,7 +892,7 @@ describe("properties routes", () => {
     });
 
     it("combines with the other filters", async () => {
-      await makeProperty(admin.id, { title: "Nyali flat", town: "Nyali" });
+      await makeProperty({ title: "Nyali flat", town: "Nyali" });
       await hold(taken.id, dayFromNow(10), dayFromNow(15));
 
       const { body } = await search(

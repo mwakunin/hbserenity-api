@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Bring up local dev dependencies (Postgres dev + test, Redis).
 set -euo pipefail
+cd "$(dirname "$0")"
 
 docker compose up -d
 
@@ -37,6 +38,12 @@ while true; do
 
   sleep 1
 done
+
+# The two unprivileged roles the API connects as. Roles belong to the server,
+# not to a database, but the grants inside are per database, so it runs on both.
+# Changes nothing when they already exist.
+docker exec -i rentals-postgres-dev psql -q -v ON_ERROR_STOP=1 -U rentals -d rentals_dev < db/roles.sql
+docker exec -i rentals-postgres-test psql -q -v ON_ERROR_STOP=1 -U rentals -d rentals_test < db/roles.sql
 
 echo "Dev services ready:"
 echo "  Postgres (dev):  postgresql://rentals:rentals@localhost:5434/rentals_dev"

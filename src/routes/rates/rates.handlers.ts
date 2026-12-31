@@ -2,9 +2,8 @@ import { and, asc, eq, gt, lt } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { TenantRouteHandler } from "@/lib/types";
 
-import db from "@/db";
 import { properties, propertyRateOverrides } from "@/db/schema";
 import { isExclusionViolation } from "@/lib/db-errors";
 import { nightlyBreakdown } from "@/lib/pricing";
@@ -16,7 +15,8 @@ import type {
   RemoveOverrideRoute,
 } from "./rates.routes";
 
-export const createOverride: AppRouteHandler<CreateOverrideRoute> = async (c) => {
+export const createOverride: TenantRouteHandler<CreateOverrideRoute> = async (c) => {
+  const { db } = c.var;
   const { propertyId, startDate, endDate, pricePerNightCents, label }
     = c.req.valid("json");
 
@@ -35,7 +35,7 @@ export const createOverride: AppRouteHandler<CreateOverrideRoute> = async (c) =>
         return null;
 
       const [row] = await tx.insert(propertyRateOverrides)
-        .values({ propertyId, startDate, endDate, pricePerNightCents, label })
+        .values({ hostId: c.var.host.id, propertyId, startDate, endDate, pricePerNightCents, label })
         .returning();
 
       return row;
@@ -64,7 +64,8 @@ export const createOverride: AppRouteHandler<CreateOverrideRoute> = async (c) =>
   }
 };
 
-export const listForProperty: AppRouteHandler<ListForPropertyRoute> = async (c) => {
+export const listForProperty: TenantRouteHandler<ListForPropertyRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
 
   const [property] = await db.select({ id: properties.id })
@@ -83,7 +84,8 @@ export const listForProperty: AppRouteHandler<ListForPropertyRoute> = async (c) 
   return c.json({ data }, HttpStatusCodes.OK);
 };
 
-export const removeOverride: AppRouteHandler<RemoveOverrideRoute> = async (c) => {
+export const removeOverride: TenantRouteHandler<RemoveOverrideRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
 
   const removed = await db.transaction(async (tx) => {
@@ -118,7 +120,8 @@ export const removeOverride: AppRouteHandler<RemoveOverrideRoute> = async (c) =>
   return c.body(null, HttpStatusCodes.NO_CONTENT);
 };
 
-export const quote: AppRouteHandler<QuoteRoute> = async (c) => {
+export const quote: TenantRouteHandler<QuoteRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const { checkIn, checkOut } = c.req.valid("query");
 

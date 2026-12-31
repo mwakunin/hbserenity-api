@@ -10,11 +10,15 @@ import {
   tooManyRequestsSchema,
   unauthorizedSchema,
 } from "@/lib/constants";
-import { requireAuth, requireRole } from "@/middlewares/auth";
+import { requireAuth, requireMembershipRole } from "@/middlewares/auth";
+import { withHost, withTenant } from "@/middlewares/tenant";
 
 const tags = ["Admin"];
 
-const adminOnly = () => [requireAuth, requireRole("admin")];
+const adminOnly = () => [requireAuth, withTenant, requireMembershipRole("admin")];
+
+/** For the sweep, which calls Safaricom, and the list, which picks its own isolation level. */
+const adminOnlyInSteps = () => [requireAuth, withHost, requireMembershipRole("admin")];
 
 export const reconcileResponseSchema = z.object({
   examined: z.number().int(),
@@ -125,7 +129,7 @@ export const listPayments = createRoute({
     + "`from`/`to` are Kenyan calendar days and half-open, so `from=2026-09-01"
     + "&to=2026-10-01` is exactly September. Correlation ids are never "
     + "returned, here or anywhere else.",
-  middleware: adminOnly(),
+  middleware: adminOnlyInSteps(),
   request: {
     query: listPaymentsQuerySchema,
   },
@@ -151,7 +155,7 @@ export const reconcile = createRoute({
     + "it cannot prove what happened, so this is what eventually resolves "
     + "them. Idempotent — safe to run on a schedule and safe to run twice at "
     + "once. NOT scheduled automatically: point an external cron at it.",
-  middleware: adminOnly(),
+  middleware: adminOnlyInSteps(),
   responses: {
     [HttpStatusCodes.OK]: jsonContent(reconcileResponseSchema, "What the sweep settled"),
     [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),

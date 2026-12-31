@@ -13,14 +13,14 @@ const router = createRouter()
       path: "/",
       responses: {
         [HttpStatusCodes.OK]: jsonContent(
-          createMessageObjectSchema("Rentals API"),
-          "Rentals API Index",
+          createMessageObjectSchema("Brixa Home Management API"),
+          "Which API this is",
         ),
       },
     }),
     (c) => {
       return c.json({
-        message: "Rentals API",
+        message: "Brixa Home Management API",
       }, HttpStatusCodes.OK);
     },
   );

@@ -1,23 +1,15 @@
 import { eq } from "drizzle-orm";
+import { Client } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
-import db, { pool } from "@/db";
+import db from "@/db";
 import { bookings, payments } from "@/db/schema";
 import { sentEmails } from "@/lib/email";
 import { resetTokenCache } from "@/lib/mpesa";
 import { notifyBookingCancelled } from "@/lib/notifications";
-import {
-  dayFromNow,
-  makeProperty,
-  nextEmail,
-  nextPhone,
-  resetDb,
-  signIn,
-  signUpWithEmail,
-} from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextEmail, nextPhone, resetDb, scopeOf, signIn, signUpWithEmail, testHost } from "@/test/helpers";
 
 /**
  * Mail sent around a payment.
@@ -89,7 +81,7 @@ describe("payment notifications", () => {
     resetTokenCache();
 
     admin = await signIn(nextPhone(), "admin");
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
     propertyId = property.id;
 
     // An email signup, so the guest has an address that can actually receive
@@ -123,7 +115,7 @@ describe("payment notifications", () => {
       body: JSON.stringify({ phoneNumber: "0712345678" }),
     });
 
-    return app.request("/mpesa/callback", {
+    return app.request(`/mpesa/callback/${testHost.mpesaCallbackToken}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(successCallback("ws_CO_notify_1", totalCents / 100)),
@@ -170,7 +162,7 @@ describe("payment notifications", () => {
 
     sentEmails.length = 0;
 
-    await app.request("/mpesa/callback", {
+    await app.request(`/mpesa/callback/${testHost.mpesaCallbackToken}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(successCallback("ws_CO_notify_1", totalCents / 100)),
@@ -241,7 +233,7 @@ describe("payment notifications", () => {
 
     sentEmails.length = 0;
 
-    await app.request("/mpesa/callback", {
+    await app.request(`/mpesa/callback/${testHost.mpesaCallbackToken}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(successCallback("ws_CO_notify_2", booking.totalAmountCents / 100)),
@@ -320,7 +312,7 @@ describe("payment notifications", () => {
       expect(mail!.body).toMatch(/had not finished/i);
 
       // And the charge really can still arrive afterwards.
-      await app.request("/mpesa/callback", {
+      await app.request(`/mpesa/callback/${testHost.mpesaCallbackToken}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(successCallback("ws_CO_notify_1", totalCents / 100)),
@@ -337,6 +329,7 @@ describe("payment notifications", () => {
 
       // A second prompt answered after the booking was already settled.
       await db.insert(payments).values({
+        hostId: testHost.id,
         bookingId,
         phoneNumber: "+254712345678",
         amountCents: totalCents,
@@ -375,6 +368,7 @@ describe("payment notifications", () => {
       const booking = await created.json();
 
       await db.insert(payments).values({
+        hostId: testHost.id,
         bookingId: booking.id,
         phoneNumber: "+254712345678",
         amountCents: booking.totalAmountCents,
@@ -398,15 +392,15 @@ describe("payment notifications", () => {
     it("reads every attempt in a single query, leaving no gap to settle in", async () => {
       await payAndConfirm();
 
-      const spy = vi.spyOn(pool, "query");
+      const spy = vi.spyOn(Client.prototype, "query");
       try {
-        await notifyBookingCancelled(bookingId, {
+        await notifyBookingCancelled(scopeOf(), bookingId, {
           info: () => {},
           error: () => {},
         });
 
         const paymentReads = spy.mock.calls
-          .map(call => (typeof call[0] === "string" ? call[0] : (call[0] as { text?: string })?.text ?? ""))
+          .map(([query]: unknown[]) => (typeof query === "string" ? query : (query as { text?: string })?.text ?? ""))
           .filter(text => /from "payments"/i.test(text));
 
         expect(paymentReads).toHaveLength(1);
@@ -450,7 +444,7 @@ describe("payment notifications", () => {
       jsonResponse({ ResultCode: "1032", ResultDesc: "Request cancelled by user" }),
     ));
 
-    await app.request("/mpesa/callback", {
+    await app.request(`/mpesa/callback/${testHost.mpesaCallbackToken}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({

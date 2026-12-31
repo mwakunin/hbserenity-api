@@ -2,12 +2,16 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { SettlementScope } from "@/lib/payment-settlement";
+import type { AppRouteHandler, HostRouteHandler, TenantRouteHandler } from "@/lib/types";
 
 import db from "@/db";
-import { bookings, payments } from "@/db/schema";
+import { bookings, hosts, payments } from "@/db/schema";
+import { asHost as runFor } from "@/db/tenant-transaction";
+import { secretEquals } from "@/lib/crypto";
 import { isUniqueViolation } from "@/lib/db-errors";
 import {
+  MPESA_ACK as ACK,
   isAllowedCallbackIp,
   MpesaError,
   parseCallback,
@@ -15,6 +19,7 @@ import {
   stkPush,
   verdictFor,
 } from "@/lib/mpesa";
+import { loadMpesaAccount } from "@/lib/mpesa-account";
 import { notifyBookingConfirmed, notifyPaymentReceipt } from "@/lib/notifications";
 import {
   confirmPaidBooking,
@@ -23,15 +28,13 @@ import {
   SETTLED_STATUSES,
 } from "@/lib/payment-settlement";
 import { normalizeKenyanPhone } from "@/lib/phone";
+import { isHostAdmin } from "@/middlewares/auth";
 
 import type {
   CallbackRoute,
   InitiateRoute,
   ListForBookingRoute,
 } from "./payments.routes";
-
-/** Safaricom retries anything that isn't this, so it is the only reply we send. */
-const ACK = { ResultCode: 0, ResultDesc: "Accepted" } as const;
 
 /**
  * How long a pending push blocks another attempt outright. Safaricom's prompt
@@ -56,6 +59,7 @@ type StaleOutcome = "still_live" | "released" | "already_paid";
  * definitively means finished.
  */
 async function releaseStaleAttempt(
+  scope: SettlementScope,
   attempt: typeof payments.$inferSelect,
   log: {
     info: (o: object, m: string) => void;
@@ -84,16 +88,16 @@ async function releaseStaleAttempt(
     }
 
     // No push was ever dispatched, so no prompt exists.
-    await db.update(payments)
+    await scope.asHost(tx => tx.update(payments)
       .set({ status: "timeout", resultDesc: "Push was never dispatched" })
-      .where(and(eq(payments.id, attempt.id), eq(payments.status, "pending")));
+      .where(and(eq(payments.id, attempt.id), eq(payments.status, "pending"))));
     return "released";
   }
 
   // Delegated so the retry path, the callback and reconciliation all apply
   // exactly the same rules — keeping this decision in one place is what stops
   // them drifting apart.
-  const outcome = await settleAttemptFromProvider(attempt, log);
+  const outcome = await settleAttemptFromProvider(scope, attempt, log);
 
   if (outcome === "paid")
     return "already_paid";
@@ -107,16 +111,25 @@ async function releaseStaleAttempt(
   return "still_live";
 }
 
-export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
+export const initiate: HostRouteHandler<InitiateRoute> = async (c) => {
+  const { asHost, host } = c.var;
   const { id } = c.req.valid("param");
   const { phoneNumber } = c.req.valid("json");
   const user = c.var.user!;
 
-  const [booking] = await db.select().from(bookings).where(eq(bookings.id, id));
+  const { booking, account, inFlight } = await asHost(async (tx) => {
+    const [booking] = await tx.select().from(bookings).where(eq(bookings.id, id));
+    const [inFlight] = await tx.select().from(payments).where(and(
+      eq(payments.bookingId, id),
+      eq(payments.status, "pending"),
+    ));
+
+    return { booking, inFlight, account: await loadMpesaAccount(tx, host.id) };
+  });
 
   // 404 rather than 403 for someone else's booking — consistent with the
   // bookings routes, and it stops ids being probed.
-  if (!booking || (user.role !== "admin" && booking.guestId !== user.id)) {
+  if (!booking || (!isHostAdmin(c) && booking.guestId !== user.id)) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,
@@ -129,6 +142,15 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
       HttpStatusCodes.CONFLICT,
     );
   }
+
+  // Before anything is recorded: with no paybill there is nobody to pay, and an
+  // attempt inserted here would block the booking with nothing behind it.
+  const notTakingMpesa = {
+    message: `${host.name} is not taking M-Pesa payments yet. Please contact them to arrange payment.`,
+  };
+
+  if (!account)
+    return c.json(notTakingMpesa, HttpStatusCodes.CONFLICT);
 
   const payFrom = normalizeKenyanPhone(phoneNumber ?? user.phoneNumber ?? "");
   if (!payFrom) {
@@ -148,13 +170,8 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
     );
   }
 
-  const [inFlight] = await db.select().from(payments).where(and(
-    eq(payments.bookingId, booking.id),
-    eq(payments.status, "pending"),
-  ));
-
   if (inFlight) {
-    const outcome = await releaseStaleAttempt(inFlight, c.var.logger);
+    const outcome = await releaseStaleAttempt({ host, asHost, account }, inFlight, c.var.logger);
 
     if (outcome === "still_live") {
       return c.json(
@@ -176,9 +193,9 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
   // be charged twice. The `payments_one_pending_per_booking` partial unique
   // index is the real guard — the check just yields a clearer 409 in the
   // ordinary case.
-  let payment;
+  let attempt;
   try {
-    payment = await db.transaction(async (tx) => {
+    attempt = await asHost(async (tx) => {
       // Re-read the booking under a lock. The status check near the top of
       // this handler is stale by now: releaseStaleAttempt above may have made
       // network calls to Safaricom, and a callback can confirm the booking in
@@ -191,7 +208,16 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
         .for("update");
 
       if (!current || current.status !== "pending_payment")
-        return null;
+        return "not_payable" as const;
+
+      // The account too, for the same reason: the host may have saved other
+      // keys since. Held until this commits, and saving keys waits for an
+      // attempt that is recorded, so the prompt goes out on the account its
+      // result will be checked against.
+      const payee = await loadMpesaAccount(tx, host.id, { hold: true });
+
+      if (!payee)
+        return "no_account" as const;
 
       // A new row per attempt — payment history is append-only, so a retry
       // never overwrites the record of a previous failure.
@@ -201,14 +227,15 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
       // prompt may exist, and nothing may release the attempt without proof it
       // doesn't — doing it separately left a window where the booking could be
       // confirmed between insert and marker.
-      const [row] = await tx.insert(payments).values({
+      const [payment] = await tx.insert(payments).values({
+        hostId: host.id,
         bookingId: booking.id,
         phoneNumber: payFrom,
         amountCents: booking.totalAmountCents,
         pushDispatchedAt: new Date(),
       }).returning();
 
-      return row;
+      return { payment, payee };
     });
   }
   catch (err) {
@@ -221,16 +248,21 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
     throw err;
   }
 
-  if (!payment) {
+  if (attempt === "no_account")
+    return c.json(notTakingMpesa, HttpStatusCodes.CONFLICT);
+
+  if (attempt === "not_payable") {
     return c.json(
       { message: "This booking is no longer awaiting payment." },
       HttpStatusCodes.CONFLICT,
     );
   }
 
+  const { payment, payee } = attempt;
+
   let push;
   try {
-    push = await stkPush({
+    push = await stkPush(payee, {
       phoneNumber: payFrom,
       amountCents: booking.totalAmountCents,
       accountReference: booking.id.slice(0, 8),
@@ -247,9 +279,9 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
     const refusedByDaraja = err instanceof MpesaError && err.definitive;
 
     if (refusedByDaraja) {
-      await db.update(payments)
+      await asHost(tx => tx.update(payments)
         .set({ status: "failed", resultDesc: (err as MpesaError).message })
-        .where(and(eq(payments.id, payment.id), eq(payments.status, "pending")));
+        .where(and(eq(payments.id, payment.id), eq(payments.status, "pending"))));
     }
 
     return c.json(
@@ -259,12 +291,12 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
   }
 
   try {
-    await db.update(payments)
+    await asHost(tx => tx.update(payments)
       .set({
         checkoutRequestId: push.checkoutRequestId,
         merchantRequestId: push.merchantRequestId,
       })
-      .where(eq(payments.id, payment.id));
+      .where(eq(payments.id, payment.id)));
   }
   catch (err) {
     // The prompt IS live — Safaricom accepted it — but its id could not be
@@ -290,19 +322,19 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
   // callback and risk exhausting the connection pool — so instead the outcome
   // is made visible: a prompt sent against an already-settled booking is
   // flagged for refund rather than passing silently.
-  const [stillPayable] = await db.select({ status: bookings.status })
+  const [stillPayable] = await asHost(tx => tx.select({ status: bookings.status })
     .from(bookings)
-    .where(eq(bookings.id, booking.id));
+    .where(eq(bookings.id, booking.id)));
 
   if (stillPayable && stillPayable.status !== "pending_payment") {
-    await db.update(payments)
+    await asHost(tx => tx.update(payments)
       .set({
         resultDesc: `Prompt sent after the booking became '${stillPayable.status}' — possible duplicate charge, needs refund review`,
       })
       // Only while still pending: a callback may already have settled this
       // attempt, and overwriting Safaricom's own description with our note
       // would destroy the provider's record of what actually happened.
-      .where(and(eq(payments.id, payment.id), eq(payments.status, "pending")));
+      .where(and(eq(payments.id, payment.id), eq(payments.status, "pending"))));
 
     c.var.logger.error(
       {
@@ -321,6 +353,29 @@ export const initiate: AppRouteHandler<InitiateRoute> = async (c) => {
       || "A payment request has been sent to your phone.",
   }, HttpStatusCodes.ACCEPTED);
 };
+
+/**
+ * The host a callback is for, from the secret in its path.
+ *
+ * On the OWNER connection: Safaricom sends no session and calls one address for
+ * everybody, so this token is what decides the host and nothing can be scoped
+ * until it is read. A suspended host is found too, because a guest who has paid
+ * has paid, whatever we think of the host.
+ */
+async function hostForCallback(token: string) {
+  const [row] = await db
+    .select({
+      id: hosts.id,
+      name: hosts.name,
+      phone: hosts.phone,
+      email: hosts.email,
+      token: hosts.mpesaCallbackToken,
+    })
+    .from(hosts)
+    .where(eq(hosts.mpesaCallbackToken, token));
+
+  return row?.token && secretEquals(row.token, token) ? row : null;
+}
 
 export const callback: AppRouteHandler<CallbackRoute> = async (c) => {
   const log = c.var.logger;
@@ -342,7 +397,21 @@ export const callback: AppRouteHandler<CallbackRoute> = async (c) => {
     return c.json(ACK, HttpStatusCodes.OK);
   }
 
-  const [payment] = await db.select().from(payments).where(eq(payments.checkoutRequestId, parsed.checkoutRequestId));
+  const { token } = c.req.valid("param");
+  const host = await hostForCallback(token);
+
+  if (!host) {
+    // Never the whole token: a mistyped one is most of a real one.
+    log.warn({ token: token.slice(0, 6) }, "M-Pesa callback to an unknown address; ignored");
+    return c.json(ACK, HttpStatusCodes.OK);
+  }
+
+  // From here on every read is this host's. Another host's checkout id finds
+  // nothing, whoever sent it.
+  const asHost = runFor(host.id);
+  const [payment] = await asHost(tx => tx.select()
+    .from(payments)
+    .where(eq(payments.checkoutRequestId, parsed.checkoutRequestId)));
 
   if (!payment) {
     log.warn(
@@ -376,7 +445,11 @@ export const callback: AppRouteHandler<CallbackRoute> = async (c) => {
   // guest has actually paid for.
   let verified;
   try {
-    verified = await queryStkStatus(parsed.checkoutRequestId);
+    const account = await asHost(tx => loadMpesaAccount(tx, host.id));
+    if (!account)
+      throw new MpesaError("This host has no M-Pesa account to verify with");
+
+    verified = await queryStkStatus(account, parsed.checkoutRequestId);
   }
   catch (err) {
     // Fail closed: leave the payment pending so reconciliation can settle it.
@@ -397,13 +470,13 @@ export const callback: AppRouteHandler<CallbackRoute> = async (c) => {
    * success while its booking stayed confirmed.
    */
   const settle = (values: Partial<typeof payments.$inferInsert>) =>
-    db.update(payments)
+    asHost(tx => tx.update(payments)
       .set(values)
       .where(and(
         eq(payments.id, payment.id),
         inArray(payments.status, RESOLVABLE_STATUSES),
       ))
-      .returning({ id: payments.id });
+      .returning({ id: payments.id }));
 
   const verdict = verdictFor(verified.resultCode);
 
@@ -449,7 +522,7 @@ export const callback: AppRouteHandler<CallbackRoute> = async (c) => {
     return c.json(ACK, HttpStatusCodes.OK);
   }
 
-  const settled = await db.transaction(async (tx) => {
+  const settled = await asHost(async (tx) => {
     const won = await tx.update(payments)
       .set({
         status: "success",
@@ -481,16 +554,17 @@ export const callback: AppRouteHandler<CallbackRoute> = async (c) => {
   // callback that answers anything but 200 makes Safaricom retry indefinitely,
   // so mail must not be able to fail this request — neither call throws.
   if (settled.won) {
-    await notifyPaymentReceipt(payment.id, log);
+    await notifyPaymentReceipt({ host, asHost }, payment.id, log);
 
     if (settled.bookingConfirmed)
-      await notifyBookingConfirmed(payment.bookingId, log);
+      await notifyBookingConfirmed({ host, asHost }, payment.bookingId, log);
   }
 
   return c.json(ACK, HttpStatusCodes.OK);
 };
 
-export const listForBooking: AppRouteHandler<ListForBookingRoute> = async (c) => {
+export const listForBooking: TenantRouteHandler<ListForBookingRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const user = c.var.user!;
 
@@ -498,7 +572,7 @@ export const listForBooking: AppRouteHandler<ListForBookingRoute> = async (c) =>
     .from(bookings)
     .where(eq(bookings.id, id));
 
-  if (!booking || (user.role !== "admin" && booking.guestId !== user.id)) {
+  if (!booking || (!isHostAdmin(c) && booking.guestId !== user.id)) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,

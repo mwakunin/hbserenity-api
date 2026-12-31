@@ -1,9 +1,14 @@
 import { and, eq, inArray, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 
-import db from "@/db";
+import type { AppDb } from "@/db";
+import type { AsHost } from "@/db/tenant-transaction";
+
 import { bookings, payments } from "@/db/schema";
 
+import type { Correspondent } from "./notifications";
+
 import { todayInBusinessZone } from "./dates";
+import { loadMpesaAccount } from "./mpesa-account";
 import { RESOLVABLE_STATUSES, settleAttemptFromProvider } from "./payment-settlement";
 import { fullyRefunded } from "./refunds";
 
@@ -43,24 +48,37 @@ interface Logger {
   error: (o: object, m: string) => void;
 }
 
+/** Whose rows a sweep works on. One host at a time, always. */
+export interface HostScope {
+  host: Correspondent & { id: string };
+  asHost: AsHost;
+}
+
 /**
- * Sweeps unresolved attempts and asks Safaricom what happened to each.
+ * Sweeps one host's unresolved attempts and asks Safaricom what happened to
+ * each, on that host's own paybill.
  *
  * Idempotent and safe to run concurrently with itself or with a live callback:
  * every write is a compare-and-swap, so a second runner settles nothing twice.
  */
-export async function reconcilePayments(log: Logger): Promise<ReconcileSummary> {
+export async function reconcilePayments(
+  { host, asHost }: HostScope,
+  log: Logger,
+): Promise<ReconcileSummary> {
   const olderThan = new Date(Date.now() - MIN_AGE_MS);
 
-  const stale = await db.select().from(payments).where(and(
-    // The same set the settlement module treats as still resolvable.
-    // `timeout` records that we stopped waiting, not that Safaricom ruled, so
-    // an aged timeout row with a reference must still be swept — a late
-    // callback could settle it, and so should this.
-    inArray(payments.status, RESOLVABLE_STATUSES),
-    isNotNull(payments.checkoutRequestId),
-    lt(payments.createdAt, olderThan),
-  ));
+  const { stale, account } = await asHost(async tx => ({
+    stale: await tx.select().from(payments).where(and(
+      // The same set the settlement module treats as still resolvable.
+      // `timeout` records that we stopped waiting, not that Safaricom ruled, so
+      // an aged timeout row with a reference must still be swept — a late
+      // callback could settle it, and so should this.
+      inArray(payments.status, RESOLVABLE_STATUSES),
+      isNotNull(payments.checkoutRequestId),
+      lt(payments.createdAt, olderThan),
+    )),
+    account: await loadMpesaAccount(tx, host.id),
+  }));
 
   const summary: ReconcileSummary = {
     examined: stale.length,
@@ -72,7 +90,11 @@ export async function reconcilePayments(log: Logger): Promise<ReconcileSummary> 
 
   // Sequential on purpose: Daraja rate-limits, and a sweep has no deadline.
   for (const attempt of stale) {
-    const outcome = await settleAttemptFromProvider(attempt, log);
+    // An attempt with no account to ask about it stays pending, and turns up on
+    // the attention list like any other nobody could settle.
+    const outcome = account
+      ? await settleAttemptFromProvider({ host, asHost, account }, attempt, log)
+      : "unresolved";
 
     // Counted by what this pass actually changed, so the admin summary can't
     // claim a settlement that a concurrent runner or callback really made.
@@ -116,7 +138,7 @@ export interface AttentionItem {
  * cannot prove what happened — each represents real money that may need a
  * refund or a manual confirmation.
  */
-export async function paymentsNeedingAttention(): Promise<AttentionItem[]> {
+export async function paymentsNeedingAttention(db: AppDb): Promise<AttentionItem[]> {
   const stuckBefore = new Date(Date.now() - STUCK_AFTER_MS);
 
   const rows = await db.select({
@@ -176,7 +198,7 @@ export async function paymentsNeedingAttention(): Promise<AttentionItem[]> {
  * Uses the half-open convention — a stay ending today is over, because
  * check-out day is already bookable by the next guest.
  */
-export async function completePastStays(): Promise<number> {
+export async function completePastStays(db: AppDb): Promise<number> {
   const today = todayInBusinessZone();
 
   const completed = await db.update(bookings)
@@ -191,7 +213,7 @@ export async function completePastStays(): Promise<number> {
 }
 
 /** Releases attempts that never got as far as a push, so retries aren't blocked. */
-export async function releaseUndispatched(): Promise<number> {
+export async function releaseUndispatched(db: AppDb): Promise<number> {
   const olderThan = new Date(Date.now() - MIN_AGE_MS);
 
   const released = await db.update(payments)

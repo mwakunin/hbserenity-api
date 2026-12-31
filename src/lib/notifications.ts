@@ -1,6 +1,8 @@
 import { eq } from "drizzle-orm";
 
-import db from "@/db";
+import type { AppDb } from "@/db";
+import type { AsHost } from "@/db/tenant-transaction";
+
 import { bookings, payments, properties, user } from "@/db/schema";
 
 import { emailDeliverable, sendEmail } from "./email";
@@ -30,6 +32,38 @@ interface Logger {
   error: (o: object, m: string) => void;
 }
 
+/** Who a guest is hearing from, and how they can answer. */
+export interface Correspondent {
+  name: string;
+  phone: string | null;
+  email: string | null;
+}
+
+/** The host whose guest is written to, and a way to read that host's rows. */
+interface MailScope {
+  host: Correspondent;
+  asHost: AsHost;
+}
+
+/**
+ * How to reach the host, as the end of a message.
+ *
+ * All mail is sent from one address, which nobody at this host reads. So
+ * "reply to this email" is only said when a reply would go to them.
+ */
+function contactLine(host: Correspondent, about: string): string | null {
+  if (host.email)
+    return `Reply to this email if ${about}.`;
+  if (host.phone)
+    return `Call ${host.name} on ${host.phone} if ${about}.`;
+  return null;
+}
+
+/** Leaves out the lines that do not apply. An empty string is a blank line. */
+function lines(...parts: (string | null)[]): string {
+  return parts.filter(line => line !== null).join("\n");
+}
+
 /** Shillings from cents, for display only. Money is never stored this way. */
 function formatMoney(cents: number, currency: string): string {
   return `${currency} ${(cents / 100).toLocaleString("en-KE")}`;
@@ -53,8 +87,8 @@ function formatDate(date: string): string {
  * Returns null if the booking has vanished — possible if it is deleted between
  * the commit and this call, and not worth failing over.
  */
-async function loadBookingContext(bookingId: string) {
-  const [row] = await db.select({
+async function loadBookingContext(tx: AppDb, bookingId: string) {
+  const [row] = await tx.select({
     reference: bookings.id,
     checkIn: bookings.checkIn,
     checkOut: bookings.checkOut,
@@ -83,6 +117,7 @@ async function loadBookingContext(bookingId: string) {
  * `confirmed`, and only after it committed.
  */
 export async function notifyBookingConfirmed(
+  { host, asHost }: MailScope,
   bookingId: string,
   log: Logger,
 ): Promise<void> {
@@ -90,7 +125,7 @@ export async function notifyBookingConfirmed(
     if (!emailDeliverable)
       return;
 
-    const booking = await loadBookingContext(bookingId);
+    const booking = await asHost(tx => loadBookingContext(tx, bookingId));
     if (!booking)
       return;
 
@@ -111,7 +146,8 @@ export async function notifyBookingConfirmed(
     await sendEmail({
       to: booking.guestEmail,
       subject: `Your stay at ${booking.propertyTitle} is confirmed`,
-      body: [
+      replyTo: host.email ?? undefined,
+      body: lines(
         `Hi ${booking.guestName},`,
         "",
         "Your payment came through and your booking is confirmed.",
@@ -126,8 +162,11 @@ export async function notifyBookingConfirmed(
         `  Total paid ${formatMoney(booking.totalAmountCents, booking.currency)}`,
         `  Reference  ${booking.reference}`,
         "",
-        "We look forward to hosting you. Reply to this email if anything needs changing.",
-      ].join("\n"),
+        "We look forward to hosting you.",
+        contactLine(host, "anything needs changing"),
+        "",
+        host.name,
+      ),
     });
   }
   catch (err) {
@@ -171,6 +210,7 @@ function refundLine(paidCents: number, inFlight: boolean, currency: string): str
  * nothing in the system is bound to.
  */
 export async function notifyBookingCancelled(
+  { host, asHost }: MailScope,
   bookingId: string,
   log: Logger,
 ): Promise<void> {
@@ -178,7 +218,7 @@ export async function notifyBookingCancelled(
     if (!emailDeliverable)
       return;
 
-    const booking = await loadBookingContext(bookingId);
+    const booking = await asHost(tx => loadBookingContext(tx, bookingId));
     if (!booking || !isDeliverableEmail(booking.guestEmail))
       return;
 
@@ -196,12 +236,12 @@ export async function notifyBookingCancelled(
     // `payments_one_pending_per_booking` constrains only pending rows, and the
     // duplicate-charge path exists precisely because a prompt can be answered
     // after the booking was already settled.
-    const attempts = await db.select({
+    const attempts = await asHost(tx => tx.select({
       status: payments.status,
       amountCents: payments.amountCents,
     })
       .from(payments)
-      .where(eq(payments.bookingId, bookingId));
+      .where(eq(payments.bookingId, bookingId)));
 
     const paidCents = attempts
       .filter(a => a.status === "success")
@@ -220,7 +260,8 @@ export async function notifyBookingCancelled(
     await sendEmail({
       to: booking.guestEmail,
       subject: `Your booking at ${booking.propertyTitle} has been cancelled`,
-      body: [
+      replyTo: host.email ?? undefined,
+      body: lines(
         `Hi ${booking.guestName},`,
         "",
         `Your booking at ${booking.propertyTitle} for `
@@ -232,8 +273,10 @@ export async function notifyBookingCancelled(
         "",
         refundLine(paidCents, inFlight, booking.currency),
         "",
-        "Reply to this email if anything looks wrong.",
-      ].filter(line => line !== null).join("\n"),
+        contactLine(host, "anything looks wrong"),
+        "",
+        host.name,
+      ),
     });
   }
   catch (err) {
@@ -252,6 +295,7 @@ export async function notifyBookingCancelled(
  * be a lie.
  */
 export async function notifyPaymentReceipt(
+  { host, asHost }: MailScope,
   paymentId: string,
   log: Logger,
 ): Promise<void> {
@@ -259,26 +303,30 @@ export async function notifyPaymentReceipt(
     if (!emailDeliverable)
       return;
 
-    const [payment] = await db.select({
-      amountCents: payments.amountCents,
-      receipt: payments.mpesaReceiptNumber,
-      phoneNumber: payments.phoneNumber,
-      bookingId: payments.bookingId,
-    })
-      .from(payments)
-      .where(eq(payments.id, paymentId));
+    const found = await asHost(async (tx) => {
+      const [payment] = await tx.select({
+        amountCents: payments.amountCents,
+        receipt: payments.mpesaReceiptNumber,
+        phoneNumber: payments.phoneNumber,
+        bookingId: payments.bookingId,
+      })
+        .from(payments)
+        .where(eq(payments.id, paymentId));
 
-    if (!payment)
+      const booking = payment && await loadBookingContext(tx, payment.bookingId);
+      return booking ? { payment, booking } : null;
+    });
+
+    if (!found || !isDeliverableEmail(found.booking.guestEmail))
       return;
 
-    const booking = await loadBookingContext(payment.bookingId);
-    if (!booking || !isDeliverableEmail(booking.guestEmail))
-      return;
+    const { payment, booking } = found;
 
     await sendEmail({
       to: booking.guestEmail,
       subject: `Payment received for ${booking.propertyTitle}`,
-      body: [
+      replyTo: host.email ?? undefined,
+      body: lines(
         `Hi ${booking.guestName},`,
         "",
         `We have received ${formatMoney(payment.amountCents, booking.currency)} by M-Pesa.`,
@@ -289,7 +337,9 @@ export async function notifyPaymentReceipt(
         `  Stay         ${formatDate(booking.checkIn)} to ${formatDate(booking.checkOut)}`,
         "",
         "Keep this email as your receipt.",
-      ].filter(line => line !== null).join("\n"),
+        "",
+        host.name,
+      ),
     });
   }
   catch (err) {

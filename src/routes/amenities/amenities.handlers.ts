@@ -2,32 +2,38 @@ import { asc, eq, inArray } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
-import type { AppRouteHandler } from "@/lib/types";
+import type { TenantRouteHandler } from "@/lib/types";
 
-import db from "@/db";
 import { amenities, properties, propertyAmenities } from "@/db/schema";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
 
 import type { CreateRoute, ListRoute, SetForPropertyRoute } from "./amenities.routes";
 
-export const list: AppRouteHandler<ListRoute> = async (c) => {
-  const data = await db.select()
+/** What a client needs to show one. */
+const PUBLIC_COLUMNS = { id: amenities.id, name: amenities.name, icon: amenities.icon };
+
+export const list: TenantRouteHandler<ListRoute> = async (c) => {
+  const { db } = c.var;
+  const data = await db.select(PUBLIC_COLUMNS)
     .from(amenities)
     .orderBy(asc(amenities.name));
 
   return c.json({ data }, HttpStatusCodes.OK);
 };
 
-export const create: AppRouteHandler<CreateRoute> = async (c) => {
+export const create: TenantRouteHandler<CreateRoute> = async (c) => {
+  const { db } = c.var;
   const input = c.req.valid("json");
 
   try {
-    const [created] = await db.insert(amenities).values(input).returning();
+    const [created] = await db.insert(amenities)
+      .values({ ...input, hostId: c.var.host.id })
+      .returning(PUBLIC_COLUMNS);
 
     return c.json(created, HttpStatusCodes.CREATED);
   }
   catch (err) {
-    // `amenities.name` is UNIQUE. Checking first and inserting after would
+    // The name is unique per host. Checking first and inserting after would
     // still let two concurrent adds through, so the constraint is the answer
     // and this only turns it into a readable status.
     if (isUniqueViolation(err))
@@ -54,11 +60,12 @@ function unknownAmenities(ids: string[]) {
 }
 
 type SetResult
-  = | { kind: "ok"; data: typeof amenities.$inferSelect[] }
+  = | { kind: "ok"; data: Omit<typeof amenities.$inferSelect, "hostId">[] }
     | { kind: "no-property" }
     | { kind: "unknown-amenities"; ids: string[] };
 
-export const setForProperty: AppRouteHandler<SetForPropertyRoute> = async (c) => {
+export const setForProperty: TenantRouteHandler<SetForPropertyRoute> = async (c) => {
+  const { db } = c.var;
   const { id } = c.req.valid("param");
   const { amenityIds } = c.req.valid("json");
 
@@ -107,15 +114,11 @@ export const setForProperty: AppRouteHandler<SetForPropertyRoute> = async (c) =>
 
       if (wanted.length > 0) {
         await tx.insert(propertyAmenities).values(
-          wanted.map(amenityId => ({ propertyId: id, amenityId })),
+          wanted.map(amenityId => ({ hostId: c.var.host.id, propertyId: id, amenityId })),
         );
       }
 
-      const data = await tx.select({
-        id: amenities.id,
-        name: amenities.name,
-        icon: amenities.icon,
-      })
+      const data = await tx.select(PUBLIC_COLUMNS)
         .from(propertyAmenities)
         .innerJoin(amenities, eq(propertyAmenities.amenityId, amenities.id))
         .where(eq(propertyAmenities.propertyId, id))

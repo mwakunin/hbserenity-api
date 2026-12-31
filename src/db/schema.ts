@@ -4,12 +4,14 @@ import {
   check,
   date,
   doublePrecision,
+  foreignKey,
   index,
   integer,
   pgEnum,
   pgTable,
   text,
   timestamp,
+  unique,
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
@@ -45,6 +47,25 @@ function createdAt() {
  */
 function wholeShillings(name: string, column: unknown) {
   return check(name, sql`${column} % 100 = 0 AND ${column} >= 0`);
+}
+
+/**
+ * Restricts a text column to a known set of values.
+ *
+ * `.$type<>()` constrains what this codebase can assign and nothing else, so a
+ * seed or a hand-run correction could store a status that every switch falls
+ * through. A CHECK rather than a pgEnum because these sets change with the
+ * product, and a CHECK is dropped and re-added in one ordinary migration.
+ */
+function oneOf(name: string, column: unknown, values: readonly string[]) {
+  // `sql.raw`, because a constraint has to carry the values themselves and not
+  // bind parameters. Every set is written in this file; the test keeps it so.
+  for (const value of values) {
+    if (!/^[a-z_]+$/.test(value))
+      throw new Error(`oneOf(${name}): unexpected value ${JSON.stringify(value)}`);
+  }
+
+  return check(name, sql`${column} IN (${sql.raw(values.map(v => `'${v}'`).join(", "))})`);
 }
 
 // ---------------------------------------------------------------------------
@@ -87,6 +108,189 @@ export const paymentStatusEnum = pgEnum("payment_status", [
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
+// Hosts
+//
+// Each host is a separate business on the platform, with their own address,
+// listings, guests' bookings and money. Every table below carries `host_id`,
+// and row-level security (migration 0017) keeps one host's rows from another.
+//
+// Policies do NOT constrain foreign keys: Postgres checks a reference as the
+// table's owner, so a booking whose own `host_id` is right could still point at
+// another host's property. That is why children reference `(host_id, id)` rather
+// than `id`, and why parents carry a unique on the pair. It is redundant
+// against the primary key, and it makes the mistake unrepresentable.
+// ---------------------------------------------------------------------------
+
+export const HOST_STATUSES = ["trial", "active", "suspended"] as const;
+export type HostStatus = typeof HOST_STATUSES[number];
+
+export const MEMBERSHIP_ROLES = ["admin"] as const;
+export type MembershipRole = typeof MEMBERSHIP_ROLES[number];
+
+export const hosts = pgTable(
+  "hosts",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** The business's name, as guests know it. */
+    name: text("name").notNull(),
+    /**
+     * Their address now: `serenity` in `serenity.example.co.ke`. The ones they
+     * had before are in `host_addresses`, along with this one.
+     */
+    subdomain: text("subdomain").notNull().unique(),
+    phone: text("phone"),
+    email: text("email"),
+    /** Their logo, and ImageKit's id for it: the only way to delete the file. */
+    logoUrl: text("logo_url"),
+    logoFileId: text("logo_file_id"),
+    /** `#rrggbb`, lowercase. Null is the product's own colour. */
+    brandColour: text("brand_colour"),
+    /** `suspended` takes the site down. Safaricom's results are still recorded. */
+    status: text("status").$type<HostStatus>().notNull().default("trial"),
+
+    /**
+     * The last day the host has paid us for, or their trial covers. Null means
+     * they are not charged, which is every host from before there was a charge.
+     *
+     * Not in `rentals_app`'s grant: a host cannot extend their own.
+     */
+    paidUntil: date("paid_until", { mode: "string" }),
+    /** The last billing email sent, as `<paid_until>:<notice>`, so each goes once. */
+    billingNotice: text("billing_notice"),
+
+    // Guests pay each host directly, on the host's own number. Money never
+    // passes through the platform's account.
+    /** Their paybill or, when they take payment on a till, its store number. */
+    mpesaShortcode: text("mpesa_shortcode"),
+    /** The Buy Goods till guests pay. Null when they pay the paybill itself. */
+    mpesaTill: text("mpesa_till"),
+    /** The Daraja keys, encrypted (lib/crypto.ts). Never returned by any route. */
+    mpesaCredentials: text("mpesa_credentials"),
+    /**
+     * This host's own segment of the address Safaricom posts results to.
+     *
+     * A callback has no session and no subdomain, and everything in its body is
+     * supplied by whoever sent it, so which host it belongs to comes from this:
+     * 256 random bits that only Safaricom is given.
+     */
+    mpesaCallbackToken: text("mpesa_callback_token").unique(),
+
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  table => [
+    oneOf("hosts_status_known", table.status, HOST_STATUSES),
+    check("hosts_name_not_blank", sql`length(trim(${table.name})) > 0`),
+    // Half a configuration would take a guest as far as the PIN prompt and
+    // then fail.
+    check(
+      "hosts_mpesa_all_or_none",
+      sql`(${table.mpesaShortcode} IS NULL) = (${table.mpesaCredentials} IS NULL)
+        AND (${table.mpesaShortcode} IS NULL) = (${table.mpesaCallbackToken} IS NULL)`,
+    ),
+    check(
+      "hosts_mpesa_till_with_store",
+      sql`${table.mpesaTill} IS NULL OR ${table.mpesaShortcode} IS NOT NULL`,
+    ),
+    check(
+      "hosts_logo_all_or_none",
+      sql`(${table.logoUrl} IS NULL) = (${table.logoFileId} IS NULL)`,
+    ),
+    // It is written into every page's styles, so nothing but a colour may be here.
+    check(
+      "hosts_brand_colour_is_hex",
+      sql`${table.brandColour} IS NULL OR ${table.brandColour} ~ '^#[0-9a-f]{6}$'`,
+    ),
+  ],
+);
+
+/**
+ * Every address a host has or has had, the present one included.
+ *
+ * An old address leads to the new one, because it is still on business cards
+ * and in guests' bookmarks. So it is never given to another host, who would
+ * receive the first one's guests: the primary key is what refuses that.
+ *
+ * Filled by a trigger on `hosts` (migration 0018), so no code has to remember
+ * to, and the one row `hosts.subdomain` names is always here.
+ */
+export const hostAddresses = pgTable(
+  "host_addresses",
+  {
+    subdomain: text("subdomain").primaryKey(),
+    hostId: uuid("host_id").notNull().references(() => hosts.id),
+    createdAt: createdAt(),
+  },
+  table => [index("host_addresses_host_idx").on(table.hostId)],
+);
+
+/**
+ * What hosts pay us, by M-Pesa to the platform's own number.
+ *
+ * Apart from `payments`, which is guests paying hosts: different payer,
+ * different account, and here the host may only look. `rentals_app` can read
+ * this and never write it, so no route a host reaches can mark one paid.
+ */
+export const subscriptionPayments = pgTable(
+  "subscription_payments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    hostId: uuid("host_id").notNull().references(() => hosts.id),
+    phoneNumber: text("phone_number").notNull(),
+    months: integer("months").notNull(),
+    /** What it came to when they paid: the price may change later. */
+    amountCents: integer("amount_cents").notNull(),
+    status: paymentStatusEnum("status").notNull().default("pending"),
+    /**
+     * This payment's own segment of the address its result is posted to. It is
+     * what says which payment a callback is about, and only Safaricom is given
+     * it, so it is never returned.
+     */
+    callbackToken: text("callback_token").notNull().unique(),
+    checkoutRequestId: text("checkout_request_id").unique(),
+    merchantRequestId: text("merchant_request_id"),
+    mpesaReceiptNumber: text("mpesa_receipt_number"),
+    resultCode: integer("result_code"),
+    resultDesc: text("result_desc"),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  table => [
+    index("subscription_payments_host_idx").on(table.hostId),
+    wholeShillings("subscription_payments_amount_whole", table.amountCents),
+    check("subscription_payments_months_range", sql`${table.months} BETWEEN 1 AND 12`),
+    // Two taps on "Pay" must not put two PIN prompts on one phone.
+    uniqueIndex("subscription_payments_one_pending_per_host")
+      .on(table.hostId)
+      .where(sql`${table.status} = 'pending'`),
+  ],
+);
+
+/**
+ * Who runs which host's business.
+ *
+ * Here rather than on `user`, because one login covers every address: the same
+ * person may run one host's homes and be a guest at another's. `user.role` only
+ * says whether they operate the platform itself. A guest needs no membership.
+ */
+export const memberships = pgTable(
+  "memberships",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    hostId: uuid("host_id").notNull().references(() => hosts.id),
+    // text, not uuid — matches Better Auth's user.id
+    userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+    role: text("role").$type<MembershipRole>().notNull(),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: createdAt(),
+  },
+  table => [
+    unique("memberships_user_host_role_key").on(table.userId, table.hostId, table.role),
+    oneOf("memberships_role_known", table.role, MEMBERSHIP_ROLES),
+  ],
+);
+
+// ---------------------------------------------------------------------------
 // Properties
 // ---------------------------------------------------------------------------
 
@@ -94,10 +298,7 @@ export const properties = pgTable(
   "properties",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    // text, not uuid — matches Better Auth's default user.id type
-    hostId: text("host_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "cascade" }),
+    hostId: uuid("host_id").notNull().references(() => hosts.id),
     title: text("title").notNull(),
     description: text("description").notNull(),
     propertyType: propertyTypeEnum("property_type").notNull(),
@@ -134,7 +335,7 @@ export const properties = pgTable(
     updatedAt: updatedAt(),
   },
   table => [
-    index("properties_host_idx").on(table.hostId),
+    unique("properties_host_id_id_key").on(table.hostId, table.id),
     index("properties_location_idx").on(table.county, table.town),
     index("properties_status_idx").on(table.status),
     wholeShillings("properties_price_per_night_whole", table.pricePerNightCents),
@@ -173,9 +374,8 @@ export const propertyImages = pgTable(
   "property_images",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    propertyId: uuid("property_id")
-      .notNull()
-      .references(() => properties.id, { onDelete: "cascade" }),
+    hostId: uuid("host_id").notNull(),
+    propertyId: uuid("property_id").notNull(),
     url: text("url").notNull(),
     /**
      * ImageKit's own id for the file.
@@ -191,6 +391,11 @@ export const propertyImages = pgTable(
     createdAt: createdAt(),
   },
   table => [
+    foreignKey({
+      name: "property_images_property_fk",
+      columns: [table.hostId, table.propertyId],
+      foreignColumns: [properties.hostId, properties.id],
+    }).onDelete("cascade"),
     index("property_images_property_idx").on(table.propertyId),
     uniqueIndex("property_images_file_id_idx").on(table.fileId),
     /**
@@ -214,9 +419,8 @@ export const propertyBlackouts = pgTable(
   "property_blackouts",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    propertyId: uuid("property_id")
-      .notNull()
-      .references(() => properties.id, { onDelete: "cascade" }),
+    hostId: uuid("host_id").notNull(),
+    propertyId: uuid("property_id").notNull(),
     // Half-open [startDate, endDate): endDate is the first available day again,
     // matching booking check-in/check-out semantics.
     startDate: date("start_date", { mode: "string" }).notNull(),
@@ -225,6 +429,11 @@ export const propertyBlackouts = pgTable(
     createdAt: createdAt(),
   },
   table => [
+    foreignKey({
+      name: "property_blackouts_property_fk",
+      columns: [table.hostId, table.propertyId],
+      foreignColumns: [properties.hostId, properties.id],
+    }).onDelete("cascade"),
     index("property_blackouts_property_idx").on(table.propertyId),
     check("property_blackouts_dates_valid", sql`${table.endDate} > ${table.startDate}`),
   ],
@@ -240,9 +449,8 @@ export const propertyRateOverrides = pgTable(
   "property_rate_overrides",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    propertyId: uuid("property_id")
-      .notNull()
-      .references(() => properties.id, { onDelete: "cascade" }),
+    hostId: uuid("host_id").notNull(),
+    propertyId: uuid("property_id").notNull(),
     // Half-open [startDate, endDate), matching bookings and blackouts, so a
     // season ending the 1st does not also price the 1st.
     startDate: date("start_date", { mode: "string" }).notNull(),
@@ -253,6 +461,11 @@ export const propertyRateOverrides = pgTable(
     createdAt: createdAt(),
   },
   table => [
+    foreignKey({
+      name: "property_rate_overrides_property_fk",
+      columns: [table.hostId, table.propertyId],
+      foreignColumns: [properties.hostId, properties.id],
+    }).onDelete("cascade"),
     index("property_rate_overrides_property_idx").on(table.propertyId),
     check("property_rate_overrides_dates_valid", sql`${table.endDate} > ${table.startDate}`),
     wholeShillings("property_rate_overrides_price_whole", table.pricePerNightCents),
@@ -265,23 +478,40 @@ export const propertyRateOverrides = pgTable(
 // Amenities (many-to-many)
 // ---------------------------------------------------------------------------
 
-export const amenities = pgTable("amenities", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  name: text("name").notNull().unique(),
-  icon: text("icon"),
-});
+// Each host has their own list, filled in when they join (lib/amenities.ts),
+// so what one host adds never appears on another's form.
+export const amenities = pgTable(
+  "amenities",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    hostId: uuid("host_id").notNull().references(() => hosts.id),
+    name: text("name").notNull(),
+    icon: text("icon"),
+  },
+  table => [
+    unique("amenities_host_id_id_key").on(table.hostId, table.id),
+    unique("amenities_host_name_key").on(table.hostId, table.name),
+  ],
+);
 
 export const propertyAmenities = pgTable(
   "property_amenities",
   {
-    propertyId: uuid("property_id")
-      .notNull()
-      .references(() => properties.id, { onDelete: "cascade" }),
-    amenityId: uuid("amenity_id")
-      .notNull()
-      .references(() => amenities.id, { onDelete: "cascade" }),
+    hostId: uuid("host_id").notNull(),
+    propertyId: uuid("property_id").notNull(),
+    amenityId: uuid("amenity_id").notNull(),
   },
   table => [
+    foreignKey({
+      name: "property_amenities_property_fk",
+      columns: [table.hostId, table.propertyId],
+      foreignColumns: [properties.hostId, properties.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "property_amenities_amenity_fk",
+      columns: [table.hostId, table.amenityId],
+      foreignColumns: [amenities.hostId, amenities.id],
+    }).onDelete("cascade"),
     uniqueIndex("property_amenities_pk").on(table.propertyId, table.amenityId),
   ],
 );
@@ -294,9 +524,8 @@ export const bookings = pgTable(
   "bookings",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    propertyId: uuid("property_id")
-      .notNull()
-      .references(() => properties.id, { onDelete: "restrict" }),
+    hostId: uuid("host_id").notNull(),
+    propertyId: uuid("property_id").notNull(),
     guestId: text("guest_id")
       .notNull()
       .references(() => user.id, { onDelete: "restrict" }),
@@ -336,6 +565,12 @@ export const bookings = pgTable(
     updatedAt: updatedAt(),
   },
   table => [
+    unique("bookings_host_id_id_key").on(table.hostId, table.id),
+    foreignKey({
+      name: "bookings_property_fk",
+      columns: [table.hostId, table.propertyId],
+      foreignColumns: [properties.hostId, properties.id],
+    }).onDelete("restrict"),
     index("bookings_property_idx").on(table.propertyId),
     index("bookings_guest_idx").on(table.guestId),
     index("bookings_dates_idx").on(table.checkIn, table.checkOut),
@@ -370,9 +605,8 @@ export const payments = pgTable(
   "payments",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    bookingId: uuid("booking_id")
-      .notNull()
-      .references(() => bookings.id, { onDelete: "cascade" }),
+    hostId: uuid("host_id").notNull(),
+    bookingId: uuid("booking_id").notNull(),
     provider: text("provider").notNull().default("mpesa"),
     phoneNumber: text("phone_number").notNull(),
     amountCents: integer("amount_cents").notNull(),
@@ -402,6 +636,12 @@ export const payments = pgTable(
     updatedAt: updatedAt(),
   },
   table => [
+    unique("payments_host_id_id_key").on(table.hostId, table.id),
+    foreignKey({
+      name: "payments_booking_fk",
+      columns: [table.hostId, table.bookingId],
+      foreignColumns: [bookings.hostId, bookings.id],
+    }).onDelete("cascade"),
     index("payments_booking_idx").on(table.bookingId),
     uniqueIndex("payments_checkout_request_idx").on(table.checkoutRequestId),
     wholeShillings("payments_amount_whole", table.amountCents),
@@ -432,11 +672,8 @@ export const refunds = pgTable(
   "refunds",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    // restrict, not cascade: deleting a payment must never silently erase
-    // the record that money was returned for it.
-    paymentId: uuid("payment_id")
-      .notNull()
-      .references(() => payments.id, { onDelete: "restrict" }),
+    hostId: uuid("host_id").notNull(),
+    paymentId: uuid("payment_id").notNull(),
     amountCents: integer("amount_cents").notNull(),
     /** Why the money went back — refund reviews are read by humans. */
     reason: text("reason").notNull(),
@@ -454,6 +691,13 @@ export const refunds = pgTable(
     createdAt: createdAt(),
   },
   table => [
+    // restrict, not cascade: deleting a payment must never silently erase
+    // the record that money was returned for it.
+    foreignKey({
+      name: "refunds_payment_fk",
+      columns: [table.hostId, table.paymentId],
+      foreignColumns: [payments.hostId, payments.id],
+    }).onDelete("restrict"),
     index("refunds_payment_idx").on(table.paymentId),
     check("refunds_amount_positive", sql`${table.amountCents} > 0`),
     check("refunds_amount_whole", sql`${table.amountCents} % 100 = 0`),
@@ -479,12 +723,9 @@ export const reviews = pgTable(
   "reviews",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    bookingId: uuid("booking_id")
-      .notNull()
-      .references(() => bookings.id, { onDelete: "cascade" }),
-    propertyId: uuid("property_id")
-      .notNull()
-      .references(() => properties.id, { onDelete: "cascade" }),
+    hostId: uuid("host_id").notNull(),
+    bookingId: uuid("booking_id").notNull(),
+    propertyId: uuid("property_id").notNull(),
     guestId: text("guest_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
@@ -493,11 +734,41 @@ export const reviews = pgTable(
     createdAt: createdAt(),
   },
   table => [
+    foreignKey({
+      name: "reviews_booking_fk",
+      columns: [table.hostId, table.bookingId],
+      foreignColumns: [bookings.hostId, bookings.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "reviews_property_fk",
+      columns: [table.hostId, table.propertyId],
+      foreignColumns: [properties.hostId, properties.id],
+    }).onDelete("cascade"),
     uniqueIndex("reviews_booking_idx").on(table.bookingId), // one review per booking
     index("reviews_property_idx").on(table.propertyId),
     check("reviews_rating_range", sql`${table.rating} BETWEEN 1 AND 5`),
   ],
 );
+
+/**
+ * Every table that belongs to one host. `rls.test.ts` holds each to its policy,
+ * and fails if a table with a `host_id` is missing from the list.
+ */
+export const TENANT_TABLES = [
+  "host_addresses",
+  "subscription_payments",
+  "memberships",
+  "amenities",
+  "properties",
+  "property_images",
+  "property_blackouts",
+  "property_rate_overrides",
+  "property_amenities",
+  "bookings",
+  "payments",
+  "refunds",
+  "reviews",
+] as const;
 
 // ---------------------------------------------------------------------------
 // Relations
@@ -511,7 +782,7 @@ export const reviews = pgTable(
 export const userRelations = relations(user, ({ many }) => ({
   sessions: many(session),
   accounts: many(account),
-  properties: many(properties),
+  memberships: many(memberships),
   bookings: many(bookings),
   reviews: many(reviews),
 }));
@@ -524,8 +795,18 @@ export const accountRelations = relations(account, ({ one }) => ({
   user: one(user, { fields: [account.userId], references: [user.id] }),
 }));
 
+export const hostsRelations = relations(hosts, ({ many }) => ({
+  memberships: many(memberships),
+  properties: many(properties),
+}));
+
+export const membershipsRelations = relations(memberships, ({ one }) => ({
+  host: one(hosts, { fields: [memberships.hostId], references: [hosts.id] }),
+  user: one(user, { fields: [memberships.userId], references: [user.id] }),
+}));
+
 export const propertiesRelations = relations(properties, ({ one, many }) => ({
-  host: one(user, { fields: [properties.hostId], references: [user.id] }),
+  host: one(hosts, { fields: [properties.hostId], references: [hosts.id] }),
   images: many(propertyImages),
   amenities: many(propertyAmenities),
   blackouts: many(propertyBlackouts),

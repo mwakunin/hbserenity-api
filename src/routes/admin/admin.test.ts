@@ -3,11 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
-import app from "@/app";
 import db from "@/db";
-import { bookings, payments } from "@/db/schema";
+import { bookings, hosts, payments } from "@/db/schema";
 import { resetTokenCache } from "@/lib/mpesa";
-import { dayFromNow, makeProperty, nextPhone, resetDb, signIn } from "@/test/helpers";
+import { app, dayFromNow, makeProperty, nextPhone, resetDb, signIn, testHost } from "@/test/helpers";
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -43,7 +42,7 @@ describe("admin payment reconciliation", () => {
 
     admin = await signIn(nextPhone(), "admin");
     guest = await signIn(nextPhone());
-    const property = await makeProperty(admin.id);
+    const property = await makeProperty();
 
     const res = await app.request("/bookings", {
       method: "POST",
@@ -63,6 +62,7 @@ describe("admin payment reconciliation", () => {
   /** A pending attempt as the payment flow would leave one. */
   async function pendingAttempt(overrides: Partial<typeof payments.$inferInsert> = {}) {
     const [row] = await db.insert(payments).values({
+      hostId: testHost.id,
       bookingId,
       phoneNumber: guest.phoneNumber,
       amountCents: 2_700_000,
@@ -204,6 +204,34 @@ describe("admin payment reconciliation", () => {
 
       const [p] = await db.select().from(payments).where(eq(payments.bookingId, bookingId));
       expect(p.status).toBe("pending");
+    });
+  });
+
+  describe("when payments cannot be reconciled", () => {
+    // Keys encrypted with a key this server no longer has. The host presses the
+    // button again and again, so what does not need the keys must not wait.
+    it("still does the rest, and still says that it failed", async () => {
+      await db.update(hosts)
+        .set({ mpesaCredentials: "not-something-we-encrypted" })
+        .where(eq(hosts.id, testHost.id));
+      const undispatched = await pendingAttempt({ checkoutRequestId: null, pushDispatchedAt: null });
+      const [stay] = await db.insert(bookings).values({
+        hostId: testHost.id,
+        propertyId: (await makeProperty()).id,
+        guestId: guest.id,
+        checkIn: dayFromNow(-4),
+        checkOut: dayFromNow(-2),
+        guestCount: 1,
+        totalAmountCents: 100_000,
+        status: "confirmed",
+      }).returning();
+
+      expect((await runSweep()).status).toBe(500);
+
+      const [attempt] = await db.select().from(payments).where(eq(payments.id, undispatched.id));
+      expect(attempt.status).toBe("timeout");
+      const [ended] = await db.select().from(bookings).where(eq(bookings.id, stay.id));
+      expect(ended.status).toBe("completed");
     });
   });
 
