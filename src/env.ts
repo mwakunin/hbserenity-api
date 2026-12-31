@@ -37,12 +37,20 @@ const PLATFORM_MPESA = [
   "PLATFORM_MPESA_PASSKEY",
 ] as const;
 
-/** One half of a connection string's login, or undefined if it isn't there. */
+/**
+ * One half of a connection string's login, or undefined if it isn't there.
+ *
+ * Read as the driver reads it (pg-connection-string), or the checks below would
+ * pass one role while it connects as another: `?user=` and `?password=` win over
+ * the login before the host, and the last of several wins over the others.
+ */
 function dsnPart(dsn: string | undefined, part: "username" | "password") {
   if (!dsn)
     return undefined;
   try {
-    return decodeURIComponent(new URL(dsn)[part]) || undefined;
+    const url = new URL(dsn);
+    const inQuery = url.searchParams.getAll(part === "username" ? "user" : "password").at(-1);
+    return inQuery || decodeURIComponent(url[part]) || undefined;
   }
   catch {
     return undefined;

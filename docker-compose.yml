@@ -22,8 +22,10 @@ services:
       # The unprivileged roles, for a new volume only. dev.sh runs the same
       # file every time, which is what covers a volume that already existed.
       - ./db/roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+    # Over TCP, not the socket. A new volume is set up by a temporary server that
+    # listens on the socket alone, and dev.sh would take that one for ready.
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U rentals -d rentals_dev]
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U rentals -d rentals_dev]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -44,8 +46,9 @@ services:
       - /var/lib/postgresql/data
     volumes:
       - ./db/roles.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+    # Over TCP — see the note on the dev database above.
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U rentals -d rentals_test]
+      test: [CMD-SHELL, pg_isready -h 127.0.0.1 -U rentals -d rentals_test]
       interval: 5s
       timeout: 5s
       retries: 5
