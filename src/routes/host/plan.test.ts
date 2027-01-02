@@ -321,6 +321,23 @@ describe("what a host pays us", () => {
       expect(pushes).toEqual([]);
     });
 
+    it.each([
+      ["has failed", 1032, 3],
+      ["has no answer", 1001, 6],
+    ])("sends no other to a host we free while we ask about the last one, which %s", async (_case, answer, minutes) => {
+      await pay();
+      await age(minutes);
+      verdict = answer;
+      whileAsking = () => given({ paidUntil: null });
+
+      const res = await pay();
+
+      expect(res.status).toBe(409);
+      expect((await res.json()).message).toMatch(/nothing to pay/);
+      expect(pushes).toHaveLength(1);
+      expect(await thePayments()).toHaveLength(1);
+    });
+
     it("leaves a host free whom we freed while they paid", async () => {
       await pay();
       await given({ paidUntil: null });

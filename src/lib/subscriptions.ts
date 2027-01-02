@@ -147,6 +147,12 @@ export type StartRefusal
     | "already_paid"
     | "mpesa_unreachable";
 
+/** Whether there is anything to pay: an operator can make a host free. */
+async function isCharged(hostId: string): Promise<boolean> {
+  const [host] = await db.select({ paidUntil: hosts.paidUntil }).from(hosts).where(eq(hosts.id, hostId));
+  return Boolean(host?.paidUntil);
+}
+
 /** Sends the PIN prompt for `months` to a host's phone. */
 export async function startSubscriptionPayment(
   { hostId, phoneNumber, months }: { hostId: string; phoneNumber: string; months: number },
@@ -154,9 +160,8 @@ export async function startSubscriptionPayment(
 ): Promise<{ paymentId: string; customerMessage: string } | StartRefusal> {
   const callbackToken = generateCallbackToken();
   const account = platformAccount(callbackToken);
-  const [host] = await db.select({ paidUntil: hosts.paidUntil }).from(hosts).where(eq(hosts.id, hostId));
 
-  if (!billing || !host?.paidUntil)
+  if (!billing || !await isCharged(hostId))
     return "not_charged";
   if (!account)
     return "no_account";
@@ -185,6 +190,11 @@ export async function startSubscriptionPayment(
       .where(eq(subscriptionPayments.id, open.id));
     if (last.status === "success")
       return "already_paid";
+
+    // Nor is the host taken to be charged still: they may have been made free
+    // while we were asking, and would pay for nothing.
+    if (!await isCharged(hostId))
+      return "not_charged";
   }
 
   let paymentId: string;
