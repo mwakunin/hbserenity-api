@@ -147,6 +147,12 @@ export type StartRefusal
     | "already_paid"
     | "mpesa_unreachable";
 
+/** Whether there is anything to pay: an operator can make a host free. */
+async function isCharged(hostId: string): Promise<boolean> {
+  const [host] = await db.select({ paidUntil: hosts.paidUntil }).from(hosts).where(eq(hosts.id, hostId));
+  return Boolean(host?.paidUntil);
+}
+
 /** Sends the PIN prompt for `months` to a host's phone. */
 export async function startSubscriptionPayment(
   { hostId, phoneNumber, months }: { hostId: string; phoneNumber: string; months: number },
@@ -154,9 +160,8 @@ export async function startSubscriptionPayment(
 ): Promise<{ paymentId: string; customerMessage: string } | StartRefusal> {
   const callbackToken = generateCallbackToken();
   const account = platformAccount(callbackToken);
-  const [host] = await db.select({ paidUntil: hosts.paidUntil }).from(hosts).where(eq(hosts.id, hostId));
 
-  if (!billing || !host?.paidUntil)
+  if (!billing || !await isCharged(hostId))
     return "not_charged";
   if (!account)
     return "no_account";
@@ -185,6 +190,11 @@ export async function startSubscriptionPayment(
       .where(eq(subscriptionPayments.id, open.id));
     if (last.status === "success")
       return "already_paid";
+
+    // Nor is the host taken to be charged still: they may have been made free
+    // while we were asking, and would pay for nothing.
+    if (!await isCharged(hostId))
+      return "not_charged";
   }
 
   let paymentId: string;
@@ -323,7 +333,9 @@ function formatDay(day: string): string {
 /**
  * Writes to the people who run a host shortly before their paid days end, and
  * again when their bookings have stopped. Once each: `billing_notice` keeps
- * which was sent, and for which date, so paying starts it over.
+ * which was sent to them, and for which date, so paying starts it over.
+ *
+ * Returns how many hosts were written to.
  */
 export async function sendBillingNotices(log: Logger): Promise<number> {
   if (!billing || !emailDeliverable)
@@ -335,7 +347,6 @@ export async function sendBillingNotices(log: Logger): Promise<number> {
     subdomain: hosts.subdomain,
     status: hosts.status,
     paidUntil: hosts.paidUntil,
-    sent: hosts.billingNotice,
   }).from(hosts).where(and(isNotNull(hosts.paidUntil), ne(hosts.status, "suspended")));
 
   let written = 0;
@@ -343,12 +354,15 @@ export async function sendBillingNotices(log: Logger): Promise<number> {
   for (const host of charged) {
     const paidUntil = host.paidUntil!;
     const notice = noticeFor({ ...host, paidUntil });
-    const mark = `${paidUntil}:${notice}`;
-
-    if (!notice || host.sent === mark)
+    if (!notice)
       continue;
 
-    const admins = await db.select({ email: user.email })
+    const mark = `${paidUntil}:${notice}`;
+    const admins = await db.select({
+      membershipId: memberships.id,
+      email: user.email,
+      sent: memberships.billingNotice,
+    })
       .from(memberships)
       .innerJoin(user, eq(user.id, memberships.userId))
       .where(and(eq(memberships.hostId, host.id), eq(memberships.isActive, true)));
@@ -360,6 +374,10 @@ export async function sendBillingNotices(log: Logger): Promise<number> {
       log.warn({ hostId: host.id, notice }, "Nobody at this host can be written to about their plan");
       continue;
     }
+
+    const waiting = recipients.filter(({ sent }) => sent !== mark);
+    if (waiting.length === 0)
+      continue;
 
     const settings = siteUrl(host.subdomain, "/admin/settings", env.BETTER_AUTH_URL, env.ROOT_DOMAIN);
     const last = host.status === "trial" ? "Your free trial" : "Your plan";
@@ -376,18 +394,23 @@ export async function sendBillingNotices(log: Logger): Promise<number> {
             + `Bookings open again as soon as you pay:\n\n${settings}`,
         };
 
-    try {
-      for (const { email } of recipients)
+    let told = 0;
+    for (const { membershipId, email } of waiting) {
+      try {
         await sendEmail({ to: email, ...message });
-    }
-    catch (err) {
-      // Not marked, so the next sweep tries again.
-      log.error({ err, hostId: host.id }, "Could not write to a host about their plan");
-      continue;
+      }
+      catch (err) {
+        // Not marked, so the next sweep tries them again.
+        log.error({ err, hostId: host.id, membershipId }, "Could not write to a host about their plan");
+        continue;
+      }
+
+      await db.update(memberships).set({ billingNotice: mark }).where(eq(memberships.id, membershipId));
+      told += 1;
     }
 
-    await db.update(hosts).set({ billingNotice: mark }).where(eq(hosts.id, host.id));
-    written += 1;
+    if (told > 0)
+      written += 1;
   }
 
   return written;

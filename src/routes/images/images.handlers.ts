@@ -7,11 +7,13 @@ import type { HostRouteHandler, TenantRouteHandler } from "@/lib/types";
 
 import { properties, propertyImages } from "@/db/schema";
 import { isUniqueViolation } from "@/lib/db-errors";
+import { requireStillAdmin } from "@/lib/host-admins";
 import {
   deleteFile,
   getFile,
   imagekitEnabled,
   isInHostFolder,
+  isInLogoFolder,
   isOwnCdnUrl,
   uploadAuth,
 } from "@/lib/imagekit";
@@ -137,7 +139,10 @@ export const attach: HostRouteHandler<AttachRoute> = async (c) => {
   // here deletes its file. So a file from outside this host's folder is
   // refused, or attaching somebody else's would be a way to destroy it. The
   // answer is the same as for an id that does not exist.
-  if (!isInHostFolder(remote, host.id))
+  //
+  // Nor is this host's own logo a photo: replacing the logo deletes its file,
+  // and would take it from the listing.
+  if (!isInHostFolder(remote, host.id) || isInLogoFolder(remote, host.id))
     return invalidUrl(c, "ImageKit has no file with that fileId", "fileId");
 
   // Compared by path: ImageKit's own url is the authority, and a query string
@@ -147,6 +152,8 @@ export const attach: HostRouteHandler<AttachRoute> = async (c) => {
 
   try {
     const created = await asHost(async (tx) => {
+      await requireStillAdmin(tx, host.id, c.var.user!.id);
+
       // One cover per property. Cleared first so the partial unique index sees
       // a single candidate; two concurrent requests still cannot both win,
       // which is what the index is for.
@@ -205,8 +212,11 @@ export const listForProperty: TenantRouteHandler<ListForPropertyRoute> = async (
 };
 
 export const patch: TenantRouteHandler<PatchRoute> = async (c) => {
+  const { db, host } = c.var;
   const { id } = c.req.valid("param");
   const body = c.req.valid("json");
+
+  await requireStillAdmin(db, host.id, c.var.user!.id);
 
   try {
     return await setImage(c, id, body);
@@ -267,12 +277,15 @@ async function setImage(
 };
 
 export const remove: HostRouteHandler<RemoveRoute> = async (c) => {
-  const { asHost } = c.var;
+  const { asHost, host } = c.var;
   const { id } = c.req.valid("param");
 
-  const [image] = await asHost(tx => tx.select()
-    .from(propertyImages)
-    .where(eq(propertyImages.id, id)));
+  const [image] = await asHost(async (tx) => {
+    // Here and not with the record below: by then the file is gone for good.
+    await requireStillAdmin(tx, host.id, c.var.user!.id);
+
+    return tx.select().from(propertyImages).where(eq(propertyImages.id, id));
+  });
 
   if (!image) {
     return c.json(

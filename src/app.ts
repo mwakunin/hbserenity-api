@@ -6,12 +6,16 @@ import admin, { adminInSteps } from "@/routes/admin/admin.index";
 import amenities from "@/routes/amenities/amenities.index";
 import bookings from "@/routes/bookings/bookings.index";
 import health from "@/routes/health.route";
+import host, { hostInSteps } from "@/routes/host/host.index";
+import hosting from "@/routes/hosting/hosting.index";
 import images, { imagesInSteps } from "@/routes/images/images.index";
 import index from "@/routes/index.route";
 import payments, { paymentCallback, paymentsInSteps } from "@/routes/payments/payments.index";
 import properties from "@/routes/properties/properties.index";
 import rates from "@/routes/rates/rates.index";
 import reviews from "@/routes/reviews/reviews.index";
+import staff from "@/routes/staff/staff.index";
+import superadmin from "@/routes/superadmin/superadmin.index";
 
 const app = createApp();
 
@@ -21,11 +25,16 @@ configureOpenAPI(app);
 const unscopedRoutes = [
   index,
   health,
+  superadmin,
+  hosting,
   paymentCallback,
 ] as const;
 
 /** Routes that act for the host the request is addressed to. */
 const hostRoutes = [
+  host,
+  hostInSteps,
+  staff,
   properties,
   bookings,
   payments,

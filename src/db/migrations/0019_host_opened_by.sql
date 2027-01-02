@@ -1,0 +1,2 @@
+ALTER TABLE "hosts" ADD COLUMN "opened_by" text;--> statement-breakpoint
+ALTER TABLE "hosts" ADD CONSTRAINT "hosts_opened_by_user_id_fk" FOREIGN KEY ("opened_by") REFERENCES "public"."user"("id") ON DELETE set null ON UPDATE no action;

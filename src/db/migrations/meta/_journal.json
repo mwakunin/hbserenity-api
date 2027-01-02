@@ -134,6 +134,20 @@
       "when": 1798572679867,
       "tag": "0018_host_sites",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798618710392,
+      "tag": "0019_host_opened_by",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798626098506,
+      "tag": "0020_plan_notices_per_person",
+      "breakpoints": true
     }
   ]
 }

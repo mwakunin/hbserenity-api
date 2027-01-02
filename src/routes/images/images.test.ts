@@ -18,6 +18,7 @@ import {
   resetDb,
   signIn,
   testHost,
+  whileLosingAccess,
 } from "@/test/helpers";
 
 const ENDPOINT = "https://ik.imagekit.io/hbserenity-test";
@@ -249,6 +250,16 @@ describe("property images", () => {
       expect(res.status).toBe(422);
     });
 
+    // Replacing a logo deletes its file, and so does removing a photo. One file
+    // used as both would be lost to the other.
+    it("422s this host's own logo", async () => {
+      mockImageKit(undefined, `/hosts/${testHost.id}/site`);
+
+      const res = await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
+      expect(res.status).toBe(422);
+      expect(await db.select().from(propertyImages)).toHaveLength(0);
+    });
+
     it("409s the same upload submitted twice", async () => {
       await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
       const again = await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" });
@@ -312,6 +323,13 @@ describe("property images", () => {
       expect((await res.json()).url).toBe(imageUrl("canonical.jpg"));
     });
 
+    it("adds nothing for somebody who loses their access meanwhile", async () => {
+      const res = await whileLosingAccess(admin, () => attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" }));
+
+      expect(res.status).toBe(403);
+      expect(await db.select().from(propertyImages)).toHaveLength(0);
+    });
+
     // Storing an unverified pair would be worse than refusing the request.
     it("502s rather than storing anything when ImageKit is unreachable", async () => {
       vi.stubGlobal("fetch", vi.fn<typeof fetch>()
@@ -358,6 +376,19 @@ describe("property images", () => {
       const rows = await db.select().from(propertyImages);
       expect(rows.find(r => r.id === first.id)!.isCover).toBe(false);
       expect(rows.find(r => r.id === second.id)!.isCover).toBe(true);
+    });
+
+    it("stays when whoever is moving it loses their access meanwhile", async () => {
+      const { id } = await (await attach(admin, { url: imageUrl("a.jpg"), fileId: "file-a" })).json();
+
+      const res = await whileLosingAccess(admin, () => app.request(`/property-images/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json", ...admin.headers },
+        body: JSON.stringify({ isCover: true }),
+      }));
+
+      expect(res.status).toBe(403);
+      expect((await db.select().from(propertyImages))[0].isCover).toBe(false);
     });
 
     // Two requests both read "no other cover" and both promote. The partial
@@ -448,6 +479,18 @@ describe("property images", () => {
         .mockRejectedValue(new Error("network down")));
 
       expect((await remove(image.id)).status).toBe(502);
+      expect(await db.select().from(propertyImages)).toHaveLength(1);
+    });
+
+    // A deleted file cannot be brought back.
+    it("deletes no file for somebody who loses their access meanwhile", async () => {
+      const image = await attached();
+      const imageKit = mockImageKit();
+
+      const res = await whileLosingAccess(admin, () => remove(image.id));
+
+      expect(res.status).toBe(403);
+      expect(imageKit).not.toHaveBeenCalled();
       expect(await db.select().from(propertyImages)).toHaveLength(1);
     });
 

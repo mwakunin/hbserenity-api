@@ -6,6 +6,7 @@ import { createErrorSchema, IdUUIDParamsSchema } from "stoker/openapi/schemas";
 import { conflictSchema, notFoundSchema, tooManyRequestsSchema, unauthorizedSchema } from "@/lib/constants";
 import { requireAuth } from "@/middlewares/auth";
 import { rateLimits } from "@/middlewares/rate-limit";
+import { fromSafaricom } from "@/middlewares/safaricom";
 import { withHost, withTenant } from "@/middlewares/tenant";
 
 import {
@@ -70,6 +71,7 @@ export const callback = createRoute({
     + "payload is treated as a hint, never as proof: the outcome is confirmed "
     + "by querying Safaricom directly before any booking changes state. "
     + "Always answers 200, because any other status makes Safaricom retry.",
+  middleware: [fromSafaricom],
   request: {
     params: z.object({ token: z.string() }),
     body: jsonContentRequired(mpesaCallbackSchema, "Safaricom's callback envelope"),

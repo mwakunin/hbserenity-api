@@ -30,10 +30,16 @@ const OWNER_ALLOWLIST = new Map([
   ["db/index.ts", "defines it"],
   ["db/migrate.ts", "runs migrations, before any host exists"],
   ["middlewares/tenant.ts", "finds the host from the address, the one bootstrap read"],
+  ["routes/superadmin/superadmin.handlers.ts", "the operator works across hosts by design"],
   [
     "routes/payments/payments.handlers.ts",
     "Safaricom's callback arrives at no host's address; the token in the path "
     + "says whose payment it is, and looking it up is the bootstrap",
+  ],
+  [
+    "lib/host-sites.ts",
+    "opens a host's site and moves it: an address decides who a host is, and "
+    + "`rentals_app` may not change one",
   ],
   [
     "lib/subscriptions.ts",

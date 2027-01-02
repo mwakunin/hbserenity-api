@@ -1,5 +1,11 @@
+import type { Context } from "hono";
+
+import { getConnInfo } from "@hono/node-server/conninfo";
+
+import env from "@/env";
+
 /**
- * Identifying the caller for rate limiting.
+ * Identifying the caller, for rate limiting and for Safaricom's callbacks.
  *
  * Only `X-Forwarded-For` is ever consulted, and only from the right. Headers
  * without hop structure — `X-Real-IP` and friends — are ignored outright:
@@ -82,4 +88,34 @@ export function resolveClientIp(
   // configured to set X-Forwarded-For instead; until then everyone behind it
   // shares the proxy's bucket, which is degraded but not bypassable.
   return socket;
+}
+
+/**
+ * An IPv4 address as it is usually written. Node listens on IPv6 as well unless
+ * told otherwise, and then reports `1.2.3.4` as `::ffff:1.2.3.4`.
+ */
+function plain(address: string): string {
+  return address.trim().replace(/^::ffff:(?=\d+\.)/i, "");
+}
+
+/** Who sent this request, by the rules above and this server's settings. */
+export function callerIp(c: Context): string | undefined {
+  let socketAddress: string | undefined;
+  try {
+    socketAddress = getConnInfo(c).remote.address;
+  }
+  catch {
+    // No socket behind this request, e.g. app.request() in tests.
+  }
+
+  const ip = resolveClientIp(
+    {
+      socketAddress: socketAddress && plain(socketAddress),
+      xForwardedFor: c.req.header("x-forwarded-for"),
+    },
+    env.TRUST_PROXY_HOPS,
+    new Set(env.TRUSTED_PROXY_IPS?.split(",").map(plain).filter(Boolean)),
+  );
+
+  return ip && plain(ip);
 }

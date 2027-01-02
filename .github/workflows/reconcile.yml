@@ -1,6 +1,7 @@
 name: Reconcile payments
 
-# The reconciliation sweep, on a timer.
+# The reconciliation sweep, on a timer. One run goes through every host in turn,
+# and one host's failure does not stop the others.
 #
 # This is load-bearing twice over. The payment flow deliberately leaves an
 # attempt pending whenever it cannot prove what happened, so this is what
@@ -143,7 +144,8 @@ jobs:
       # Anything the sweep could not fix needs a human: a push dispatched with
       # no reference, a possible duplicate charge, money against a cancelled
       # booking. Those sit in GET /admin/payments/attention until someone acts,
-      # so surface the count where it will be noticed.
+      # so surface the count where it will be noticed. The last line of the log
+      # carries the total; the lines before it carry each host's own.
       - name: Flag what needs a human
         if: success()
         run: |
